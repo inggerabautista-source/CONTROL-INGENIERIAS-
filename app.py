@@ -79,12 +79,18 @@ def avance(d):
 
 
 def vencidas(d):
-    hoy = dt.date.today()
-    return d[(d["FECHA LIMITE"].notna()) & (d["FECHA LIMITE"] < hoy) & (~d["ESTADO"].isin([OK, NA]))]
+    hoy = pd.Timestamp.today().normalize()
 
+    fechas = pd.to_datetime(
+        d["FECHA LIMITE"],
+        errors="coerce"
+    ).dt.normalize()
 
-df, EST = cargar(), estados()
-V = st.session_state.get("v", 0)
+    return d[
+        (fechas.notna()) &
+        (fechas < hoy) &
+        (~d["ESTADO"].isin([OK, NA]))
+    ]
 
 # ---------- sidebar: periodo ----------
 st.sidebar.title("🏗️ Control de Proyectos")
