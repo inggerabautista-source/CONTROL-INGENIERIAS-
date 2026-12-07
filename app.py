@@ -79,8 +79,8 @@ def avance(d):
 
 
 def vencidas(d):
-    hoy = dt.date.today()
-    return d[(d["FECHA LIMITE"].notna()) & (d["FECHA LIMITE"] < hoy) & (~d["ESTADO"].isin([OK, NA]))]
+    f = pd.to_datetime(d["FECHA LIMITE"], errors="coerce")
+    return d[(f < pd.Timestamp(dt.date.today())) & (~d["ESTADO"].isin([OK, NA]))]
 
 
 df, EST = cargar(), estados()
@@ -107,8 +107,8 @@ def filtrar(d):
     return d[m]
 
 
-t1, t2, t3, t4, t5 = st.tabs(["📊 Indicadores", "🗂️ Carátula por municipio", "📝 Actividades",
-                              "📅 Resumen trimestral / semanal", "⚙️ Configuración"])
+t1, t2, t3, tg, t4, t5 = st.tabs(["📊 Indicadores", "🗂️ Carátula por municipio", "📝 Actividades",
+                                  "📈 Gantt", "📅 Resumen trimestral / semanal", "⚙️ Configuración"])
 
 # ---------- 1. INDICADORES ----------
 with t1:
@@ -126,23 +126,23 @@ with t1:
         e = d["ESTADO"].value_counts().reset_index()
         e.columns = ["ESTADO", "n"]
         g1.plotly_chart(px.pie(e, names="ESTADO", values="n", hole=.45, color="ESTADO",
-                               color_discrete_map=COLOR, title="Por estado"), use_container_width=True)
-        av = d.groupby(["MUNICIPIO", "PROYECTO"]).apply(avance).reset_index(name="Avance %")
-        av["P"] = av["MUNICIPIO"] + " / " + av["PROYECTO"]
+                               color_discrete_map=COLOR, title="Por estado"), width="stretch")
+        av = pd.DataFrame([{"P": f"{m} / {p}", "Avance %": avance(g)}
+                           for (m, p), g in d.groupby(["MUNICIPIO", "PROYECTO"])])
         g2.plotly_chart(px.bar(av, x="Avance %", y="P", orientation="h", range_x=[0, 100],
-                               title="Avance por proyecto"), use_container_width=True)
+                               title="Avance por proyecto"), width="stretch")
         pe = d[d["PERSONA ASIGNADA"] != ""].groupby(["PERSONA ASIGNADA", "ESTADO"]).size().reset_index(name="n")
         pp = d.groupby(["PROYECTO", "ESTADO"]).size().reset_index(name="n")
         g3, g4 = st.columns(2)
         g3.plotly_chart(px.bar(pe, x="PERSONA ASIGNADA", y="n", color="ESTADO", color_discrete_map=COLOR,
-                               title="Por persona"), use_container_width=True)
+                               title="Por persona"), width="stretch")
         g4.plotly_chart(px.bar(pp, x="PROYECTO", y="n", color="ESTADO", color_discrete_map=COLOR,
-                               title="Por proyecto y estado"), use_container_width=True)
+                               title="Por proyecto y estado"), width="stretch")
         v = vencidas(d)
         if len(v):
             st.subheader("⏰ Actividades vencidas")
             st.dataframe(v[["MUNICIPIO", "PROYECTO", "NOMBRE", "FECHA LIMITE", "ESTADO", "PERSONA ASIGNADA"]],
-                         use_container_width=True, hide_index=True)
+                         width="stretch", hide_index=True)
 
 # ---------- 2. CARÁTULA ----------
 with t2:
@@ -161,14 +161,14 @@ with t2:
         proy = st.selectbox("Abrir proyecto", proys, key="cp")
         dp = df[(df["MUNICIPIO"] == mun) & (df["PROYECTO"] == proy)]
         editados = []
-        for s in SECCIONES:
+        for s in SECCIONES + [x for x in dp["SECCION"].unique() if x not in SECCIONES]:
             sub = dp[dp["SECCION"] == s]
             if sub.empty:
                 continue
             with st.expander(f"{s} — {avance(sub)}%  ({len(sub)} act.)"):
                 editados.append(st.data_editor(sub, key=f"e_{mun}_{proy}_{s}_{V}", num_rows="dynamic",
                                                column_order=[c for c in COLS if c not in OCULTAS],
-                                               column_config=col_cfg(EST), use_container_width=True))
+                                               column_config=col_cfg(EST), width="stretch"))
         if st.button("💾 Guardar proyecto", type="primary"):
             if editados:
                 ed = pd.concat(editados)
@@ -193,10 +193,45 @@ with t3:
     if solo_v: sub = vencidas(sub)
     st.caption(f"{len(sub)} actividades · edita directamente en la tabla (puedes agregar filas con ➕)")
     ed = st.data_editor(sub, key=f"all_{V}", num_rows="dynamic", column_config=col_cfg(EST),
-                        use_container_width=True, height=520)
+                        width="stretch", height=520)
     if st.button("💾 Guardar cambios", type="primary", key="sv_all"):
         guardar(pd.concat([df.drop(sub.index), ed], ignore_index=True))
         st.rerun()
+
+# ---------- GANTT ----------
+with tg:
+    if df.empty:
+        st.info("Sin datos todavía.")
+    else:
+        c = st.columns(4)
+        gm = c[0].selectbox("Municipio", ["Todos"] + muns, key="gm")
+        dg = df if gm == "Todos" else df[df["MUNICIPIO"] == gm]
+        gp = c[1].selectbox("Proyecto", ["Todos"] + sorted(dg["PROYECTO"].unique()), key="gp")
+        dg = dg if gp == "Todos" else dg[dg["PROYECTO"] == gp]
+        gs = c[2].multiselect("Sección", [x for x in SECCIONES if x in set(dg["SECCION"])], key="gs")
+        gq = c[3].multiselect("Persona", sorted(x for x in dg["PERSONA ASIGNADA"].unique() if x), key="gq")
+        if gs: dg = dg[dg["SECCION"].isin(gs)]
+        if gq: dg = dg[dg["PERSONA ASIGNADA"].isin(gq)]
+        dg = dg.assign(INI=pd.to_datetime(dg["FECHA DE INICIO"], errors="coerce"),
+                       FIN=pd.to_datetime(dg["FECHA LIMITE"], errors="coerce"))
+        ok = dg.dropna(subset=["INI", "FIN"])
+        ok = ok[ok["FIN"] >= ok["INI"]].copy()
+        st.caption(f"{len(ok)} actividades con ambas fechas · {len(dg) - len(ok)} sin fechas completas "
+                   "(captúralas en la pestaña Actividades o Carátula para que aparezcan).")
+        if not ok.empty:
+            ok["TAREA"] = ok["NOMBRE"] + "  [" + ok["PROYECTO"] + "]"
+            ok["_o"] = ok["SECCION"].map({s: i for i, s in enumerate(SECCIONES)}).fillna(99)
+            ok = ok.sort_values(["PROYECTO", "_o", "INI"])
+            fig = px.timeline(ok, x_start="INI", x_end="FIN", y="TAREA", color="ESTADO",
+                              color_discrete_map=COLOR, hover_data=["SECCION", "PERSONA ASIGNADA", "ENTREGADO A"])
+            fig.update_yaxes(autorange="reversed", title=None, categoryorder="array",
+                             categoryarray=list(ok["TAREA"]))
+            hoy_s = dt.date.today().isoformat()
+            fig.add_shape(type="line", x0=hoy_s, x1=hoy_s, y0=0, y1=1, yref="paper",
+                          line=dict(color="red", dash="dash", width=2))
+            fig.update_layout(height=max(400, 26 * len(ok) + 120), margin=dict(l=10, r=10, t=30, b=10))
+            st.plotly_chart(fig, width="stretch")
+            st.caption("Línea roja = hoy. Las fechas se editan en Actividades o en la Carátula.")
 
 # ---------- 4. RESUMEN ----------
 with t4:
@@ -213,20 +248,21 @@ with t4:
         c[2].metric("Completadas", int((rq["ESTADO"] == OK).sum())); c[3].metric("Vencidas", len(vencidas(rq)))
         piv = rq.pivot_table(index=["MUNICIPIO", "PROYECTO"], columns="ESTADO", values="NOMBRE",
                              aggfunc="count", fill_value=0)
-        st.dataframe(piv, use_container_width=True)
+        st.dataframe(piv, width="stretch")
         rq["SEMANA"] = pd.to_datetime(rq["FECHA LIMITE"]).dt.isocalendar().week.astype(int)
         w = rq.groupby(["SEMANA", "ESTADO"]).size().reset_index(name="n")
         st.plotly_chart(px.bar(w, x="SEMANA", y="n", color="ESTADO", color_discrete_map=COLOR,
-                               title="Entregas por semana del año"), use_container_width=True)
+                               title="Entregas por semana del año"), width="stretch")
         st.download_button("⬇️ Descargar resumen (CSV)", rq.to_csv(index=False).encode("utf-8-sig"),
                            f"resumen_T{q}_{y}.csv")
     st.subheader("📆 Seguimiento de esta semana")
     hoy = dt.date.today()
     ini = hoy - dt.timedelta(days=hoy.weekday()); fin = ini + dt.timedelta(days=6)
-    sem = df[(df["FECHA LIMITE"].notna()) & (df["FECHA LIMITE"] >= ini) & (df["FECHA LIMITE"] <= fin)]
+    fs = pd.to_datetime(df["FECHA LIMITE"], errors="coerce")
+    sem = df[(fs >= pd.Timestamp(ini)) & (fs <= pd.Timestamp(fin))]
     st.caption(f"Semana {hoy.isocalendar()[1]}: {ini:%d/%m} – {fin:%d/%m}")
     st.dataframe(sem[["MUNICIPIO", "PROYECTO", "NOMBRE", "FECHA LIMITE", "ESTADO", "PERSONA ASIGNADA",
-                      "ULTIMO COMENTARIO"]], use_container_width=True, hide_index=True)
+                      "ULTIMO COMENTARIO"]], width="stretch", hide_index=True)
 
 # ---------- 5. CONFIGURACIÓN ----------
 with t5:
@@ -242,6 +278,45 @@ with t5:
                      for s, items in PLANTILLA.items() for n in items]
             guardar(pd.concat([df, pd.DataFrame(filas)], ignore_index=True))
             st.success("Proyecto creado"); st.rerun()
+    st.subheader("📥 Alimentar desde Excel / CSV")
+    st.markdown("1) Descarga la plantilla, 2) llénala (una fila por actividad), 3) súbela aquí. "
+                "Si tu archivo **no trae** MUNICIPIO/PROYECTO/SECCION, indícalos abajo y se aplican a todas las filas.")
+    from io import BytesIO
+    ej = pd.DataFrame([
+        ["Tijuana", "Residencial Alba", "ESTUDIOS", "Topografía", "2026-01-12", "2026-02-13", "EN PROCESO",
+         "Ana López", "Dirección", "Se levantó el 60%", "", "ING-001", "S:\\Proyectos\\Alba\\Topografia"],
+        ["Tijuana", "Residencial Alba", "ESTUDIOS", "Mecánica de suelos", "2026-02-01", "2026-03-15", "SIN INICIAR",
+         "Luis Pérez", "", "Pendiente cotización", "", "ING-002", "https://acc.autodesk.com/..."],
+        ["Mexicali", "Parque Sol", "PRELIMINARES", "Presupuesto Base", "2026-03-02", "2026-03-27", "COMPLETADO",
+         "Ana López", "Compras", "Entregado", "", "ING-010", ""]], columns=COLS)
+    buf = BytesIO()
+    ej.to_excel(buf, index=False, sheet_name="Actividades")
+    st.download_button("⬇️ Descargar plantilla Excel (con ejemplo)", buf.getvalue(), "plantilla_actividades.xlsx")
+    xf = st.file_uploader("Subir Excel o CSV", type=["xlsx", "xls", "csv"], key="xf")
+    c = st.columns(3)
+    dmun, dpry = c[0].text_input("Municipio por defecto"), c[1].text_input("Proyecto por defecto")
+    modo = c[2].radio("Modo", ["Agregar", "Reemplazar todo"], horizontal=True)
+    if xf is not None:
+        raw = pd.read_csv(xf, dtype=str) if xf.name.lower().endswith(".csv") else pd.read_excel(xf, dtype=str)
+        norm = lambda x: str(x).strip().upper().replace("Í", "I").replace("Ó", "O").replace("É", "E").replace("Á", "A").replace("Ú", "U")
+        raw.columns = [norm(x) for x in raw.columns]
+        raw = raw.rename(columns={"ULTIMO COMENTARIO": "ULTIMO COMENTARIO", "ID INGSS": "ID-INGSS", "ID_INGSS": "ID-INGSS",
+                                  "FECHA INICIO": "FECHA DE INICIO", "FECHA LIMITE": "FECHA LIMITE", "RESPONSABLE": "PERSONA ASIGNADA"})
+        nuevo = pd.DataFrame({c_: raw[c_] if c_ in raw else "" for c_ in COLS}).fillna("")
+        if dmun: nuevo.loc[nuevo["MUNICIPIO"] == "", "MUNICIPIO"] = dmun
+        if dpry: nuevo.loc[nuevo["PROYECTO"] == "", "PROYECTO"] = dpry
+        nuevo.loc[nuevo["SECCION"] == "", "SECCION"] = "SIN SECCION"
+        nuevo["ESTADO"] = nuevo["ESTADO"].str.strip().str.upper()
+        malos = ~nuevo["ESTADO"].isin(EST)
+        nuevo.loc[malos, "ESTADO"] = EST[0]
+        for c_ in FECHAS:
+            nuevo[c_] = pd.to_datetime(nuevo[c_], errors="coerce", dayfirst=True).dt.date
+        st.dataframe(nuevo.head(20), width="stretch", hide_index=True)
+        st.caption(f"{len(nuevo)} filas listas · {int(malos.sum())} con estado no reconocido (se pusieron en '{EST[0]}') · "
+                   f"{int((nuevo['MUNICIPIO'] == '').sum())} sin municipio.")
+        if st.button("✅ Importar", type="primary"):
+            guardar(nuevo if modo == "Reemplazar todo" else pd.concat([df, nuevo], ignore_index=True))
+            st.success("Importado"); st.rerun()
     st.subheader("🎨 Estados (uno por línea)")
     txt = st.text_area("Estados", "\n".join(EST), height=150)
     st.caption(f"Los cálculos de avance usan '{OK}' y '{NA}'; si los renombras, cambia OK/NA al inicio de app.py.")
