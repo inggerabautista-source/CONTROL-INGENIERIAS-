@@ -1,12 +1,17 @@
-import json, os, datetime as dt
+import json, os, uuid, datetime as dt
+from collections import Counter
 import pandas as pd, streamlit as st, plotly.express as px
 
 st.set_page_config(page_title="Control de Proyectos", page_icon="🏗️", layout="wide")
 DATA, CFG = "tareas.csv", "config.json"
 COLS = ["MUNICIPIO", "PROYECTO", "SECCION", "NOMBRE", "FECHA DE INICIO", "FECHA LIMITE", "ESTADO",
-        "PERSONA ASIGNADA", "ENTREGADO A", "ULTIMO COMENTARIO", "LISTAS", "ID-INGSS", "RUTA", "ID TAREA"]
+        "PERSONA ASIGNADA", "ENTREGADO A", "ULTIMO COMENTARIO", "LISTAS", "ID-INGSS", "RUTA", "ID TAREA", "CLAVE", "PREDECESORAS"]
 FECHAS = ["FECHA DE INICIO", "FECHA LIMITE"]
-OCULTAS = ["MUNICIPIO", "PROYECTO", "SECCION"]
+OCULTAS = ["MUNICIPIO", "PROYECTO", "SECCION", "CLAVE", "PREDECESORAS"]
+CALC = ["DEPENDE DE", "BLOQUEADA POR"]  # columnas calculadas (solo lectura)
+VIS = ["NOMBRE", "FECHA DE INICIO", "FECHA LIMITE", "ESTADO", "BLOQUEADA POR", "PERSONA ASIGNADA", "ENTREGADO A",
+       "ULTIMO COMENTARIO", "LISTAS", "ID-INGSS", "DEPENDE DE", "RUTA", "ID TAREA"]
+INICIADOS = ["EN PROCESO", "RE-PROCESO", "COMPLETADO"]  # estados que exigen predecesoras completadas
 ESTADOS0 = ["SIN INICIAR", "DETENIDO", "EN PROCESO", "RE-PROCESO", "COMPLETADO", "NO APLICA"]
 LAB = {"ESTADO": "Estado", "n": "Actividades", "P": "Proyecto", "INI": "Inicio", "FIN": "Fin",
        "TAREA": "Tarea", "SEMANA": "Semana", "PERSONA ASIGNADA": "Persona", "PROYECTO": "Proyecto"}
@@ -142,11 +147,14 @@ def cargar():
             df[c] = ""
     for c in FECHAS:
         df[c] = pd.to_datetime(df[c], errors="coerce").dt.date
+    if len(df) and (df["CLAVE"].isin(["", "nan"])).any():
+        df = asegurar_claves(df)
+        df[COLS].to_csv(DATA, index=False)
     return df[COLS].reset_index(drop=True)
 
 
 def guardar(df):
-    df = df.copy()
+    df = asegurar_claves(df)
     df["_o"] = df["SECCION"].map({s: i for i, s in enumerate(SECCIONES)}).fillna(99)
     df = df.sort_values(["MUNICIPIO", "PROYECTO", "_o"], kind="stable").drop(columns="_o")
     df.reset_index(drop=True).to_csv(DATA, index=False)
@@ -167,6 +175,8 @@ def col_cfg(est):
         "NOMBRE": st.column_config.TextColumn("NOMBRE", width="large"),
         "ULTIMO COMENTARIO": st.column_config.TextColumn("ULTIMO COMENTARIO", width="large"),
         "RUTA": st.column_config.TextColumn("RUTA (carpeta o link)", width="medium"),
+        "BLOQUEADA POR": st.column_config.TextColumn("🔒 BLOQUEADA POR", width="medium"),
+        "DEPENDE DE": st.column_config.TextColumn("DEPENDE DE", width="medium"),
     }
 
 
@@ -180,8 +190,99 @@ def vencidas(d):
     return d[(f < pd.Timestamp(dt.date.today())) & (~d["ESTADO"].isin([OK, NA]))]
 
 
+def asegurar_claves(d):
+    d = d.copy()
+    for c in ("CLAVE", "PREDECESORAS"):
+        d[c] = d[c].fillna("").astype(str).replace("nan", "")
+    vac = d["CLAVE"] == ""
+    d.loc[vac, "CLAVE"] = [uuid.uuid4().hex[:8] for _ in range(int(vac.sum()))]
+    return d
+
+
+def vista(d):
+    """Agrega columnas calculadas: DEPENDE DE y BLOQUEADA POR (predecesoras aún no completadas)."""
+    d = asegurar_claves(d)
+    nom, est = dict(zip(d["CLAVE"], d["NOMBRE"])), dict(zip(d["CLAVE"], d["ESTADO"]))
+    lst = lambda s: [k for k in str(s).split(";") if k in nom]
+    d["DEPENDE DE"] = d["PREDECESORAS"].map(lambda s: "; ".join(nom[k] for k in lst(s)))
+    d["BLOQUEADA POR"] = d["PREDECESORAS"].map(lambda s: "; ".join(nom[k] for k in lst(s) if est[k] not in (OK, NA)))
+    return d
+
+
+def ancestros(d, k):
+    pr, vis, pila = dict(zip(d["CLAVE"], d["PREDECESORAS"])), set(), [k]
+    while pila:
+        for p in str(pr.get(pila.pop(), "")).split(";"):
+            if p and p not in vis:
+                vis.add(p)
+                pila.append(p)
+    return vis
+
+
+def aplicar_reglas(old, new):
+    """Impide iniciar/completar una tarea cuyas predecesoras no están completadas."""
+    new, msgs = asegurar_claves(new), []
+    prev = dict(zip(old["CLAVE"], old["ESTADO"]))
+    for _ in range(10):
+        v, cambio = vista(new), False
+        for i, r in v.iterrows():
+            k = r["CLAVE"]
+            if r["BLOQUEADA POR"] and r["ESTADO"] in INICIADOS and k in prev and prev[k] != r["ESTADO"]:
+                msgs.append(f"🔒 «{r['NOMBRE']}» no puede pasar a {r['ESTADO']}: primero debe completarse "
+                            f"{r['BLOQUEADA POR']}. Se dejó en {prev[k]}.")
+                new.at[i, "ESTADO"] = prev[k]
+                cambio = True
+        if not cambio:
+            break
+    return new, msgs
+
+
+def guardar_validado(old, new):
+    new, msgs = aplicar_reglas(old, new)
+    guardar(new)
+    st.session_state.avisos = msgs
+
+
+def reprograma(d, solo=None):
+    """Mueve el inicio de las sucesoras al día siguiente del fin de su predecesora (conserva la duración)."""
+    d, n = d.copy(), 0
+    idx = {k: i for i, k in zip(d.index, d["CLAVE"])}
+    for _ in range(len(d) + 1):
+        mov = False
+        for i in d.index:
+            if (solo is not None and i not in solo) or d.at[i, "ESTADO"] in (OK, NA):
+                continue
+            fines = [d.at[idx[p], "FECHA LIMITE"] for p in str(d.at[i, "PREDECESORAS"]).split(";")
+                     if p in idx and d.at[idx[p], "ESTADO"] != NA and pd.notna(d.at[idx[p], "FECHA LIMITE"])]
+            ini, fin = d.at[i, "FECHA DE INICIO"], d.at[i, "FECHA LIMITE"]
+            if not fines or pd.isna(ini):
+                continue
+            minimo = max(fines) + dt.timedelta(days=1)
+            if ini < minimo:
+                dur = (fin - ini).days if pd.notna(fin) else None
+                d.at[i, "FECHA DE INICIO"] = minimo
+                if dur is not None:
+                    d.at[i, "FECHA LIMITE"] = minimo + dt.timedelta(days=dur)
+                mov, n = True, n + 1
+        if not mov:
+            break
+    return d, n
+
+
+def etiquetas(d, proy=False):
+    base = [(f"{p} · " if proy else "") + f"{s} · {n}" for p, s, n in zip(d["PROYECTO"], d["SECCION"], d["NOMBRE"])]
+    cnt, vistos, out = Counter(base), Counter(), {}
+    for k, b in zip(d["CLAVE"], base):
+        vistos[b] += 1
+        out[k] = b if cnt[b] == 1 else f"{b} ({vistos[b]})"
+    return out
+
+
 df, EST = cargar(), estados()
+dfv = vista(df)
 V = st.session_state.get("v", 0)
+for _m in st.session_state.pop("avisos", []):
+    st.warning(_m)
 
 # ---------- sidebar: periodo ----------
 st.sidebar.title("🏗️ Control de Proyectos")
@@ -204,21 +305,22 @@ def filtrar(d):
     return d[m]
 
 
-t1, t2, t3, tg, t4, t5 = st.tabs(["📊 Indicadores", "🗂️ Carátula por municipio", "📝 Actividades",
-                                  "📈 Diagrama de Gantt", "📅 Resumen trimestral / semanal", "⚙️ Configuración"])
+t1, t2, t3, tg, td, t4, t5 = st.tabs(["📊 Indicadores", "🗂️ Carátula por municipio", "📝 Actividades",
+                                  "📈 Diagrama de Gantt", "🔗 Dependencias", "📅 Resumen trimestral / semanal", "⚙️ Configuración"])
 
 # ---------- 1. INDICADORES ----------
 with t1:
-    d = filtrar(df)
+    d = filtrar(dfv)
     if d.empty:
         st.info("Aún no hay datos. Crea un proyecto en la pestaña ⚙️ Configuración.")
     else:
-        c = st.columns(5)
+        c = st.columns(6)
         c[0].metric("Actividades", len(d))
         c[1].metric("Avance global", f"{avance(d)}%")
         c[2].metric("En proceso", int((d["ESTADO"] == "EN PROCESO").sum()))
         c[3].metric("Detenidas", int((d["ESTADO"] == "DETENIDO").sum()))
         c[4].metric("⏰ Vencidas", len(vencidas(d)))
+        c[5].metric("🔒 Bloqueadas", int(((d["BLOQUEADA POR"] != "") & ~d["ESTADO"].isin([OK, NA])).sum()))
         g1, g2 = st.columns(2)
         e = d["ESTADO"].value_counts().reset_index()
         e.columns = ["ESTADO", "n"]
@@ -256,7 +358,7 @@ with t2:
                 st.markdown(f"**{p}**")
                 st.progress(avance(dp) / 100, text=f"{avance(dp)}% · {len(vencidas(dp))} vencidas")
         proy = st.selectbox("Abrir proyecto", proys, key="cp")
-        dp = df[(df["MUNICIPIO"] == mun) & (df["PROYECTO"] == proy)]
+        dp = dfv[(dfv["MUNICIPIO"] == mun) & (dfv["PROYECTO"] == proy)]
         editados = []
         for s in SECCIONES + [x for x in dp["SECCION"].unique() if x not in SECCIONES]:
             sub = dp[dp["SECCION"] == s]
@@ -264,14 +366,14 @@ with t2:
                 continue
             with st.expander(f"{s} — {avance(sub)}%  ({len(sub)} act.)"):
                 editados.append(st.data_editor(sub, key=f"e_{mun}_{proy}_{s}_{V}", num_rows="dynamic",
-                                               column_order=[c for c in COLS if c not in OCULTAS],
-                                               column_config=col_cfg(EST), width="stretch"))
+                                               column_order=VIS,
+                                               column_config=col_cfg(EST), disabled=CALC, width="stretch"))
         if st.button("💾 Guardar proyecto", type="primary"):
             if editados:
-                ed = pd.concat(editados)
+                ed = pd.concat(editados).drop(columns=CALC, errors="ignore")
                 ed["MUNICIPIO"], ed["PROYECTO"] = mun, proy
                 resto = df.drop(dp.index)
-                guardar(pd.concat([resto, ed], ignore_index=True))
+                guardar_validado(df, pd.concat([resto, ed], ignore_index=True))
                 st.rerun()
 
 # ---------- 3. ACTIVIDADES ----------
@@ -282,17 +384,18 @@ with t3:
     fe = c_.multiselect("Estado", EST, key="ae")
     fq = d_.multiselect("Persona", sorted(x for x in df["PERSONA ASIGNADA"].unique() if x), key="aq")
     solo_v = st.checkbox("Solo vencidas")
-    sub = df
+    sub = dfv
     if fm: sub = sub[sub["MUNICIPIO"].isin(fm)]
     if fp: sub = sub[sub["PROYECTO"].isin(fp)]
     if fe: sub = sub[sub["ESTADO"].isin(fe)]
     if fq: sub = sub[sub["PERSONA ASIGNADA"].isin(fq)]
     if solo_v: sub = vencidas(sub)
     st.caption(f"{len(sub)} actividades · edita directamente en la tabla (puedes agregar filas con ➕)")
-    ed = st.data_editor(sub, key=f"all_{V}", num_rows="dynamic", column_config=col_cfg(EST),
+    ed = st.data_editor(sub, key=f"all_{V}", num_rows="dynamic", column_config=col_cfg(EST), disabled=CALC,
+                        column_order=["MUNICIPIO", "PROYECTO", "SECCION"] + VIS,
                         width="stretch", height=520)
     if st.button("💾 Guardar cambios", type="primary", key="sv_all"):
-        guardar(pd.concat([df.drop(sub.index), ed], ignore_index=True))
+        guardar_validado(df, pd.concat([df.drop(sub.index), ed.drop(columns=CALC, errors="ignore")], ignore_index=True))
         st.rerun()
 
 # ---------- GANTT ----------
@@ -302,33 +405,120 @@ with tg:
     else:
         c = st.columns(4)
         gm = c[0].selectbox("Municipio", ["Todos"] + muns, key="gm")
-        dg = df if gm == "Todos" else df[df["MUNICIPIO"] == gm]
+        dg = dfv if gm == "Todos" else dfv[dfv["MUNICIPIO"] == gm]
         gp = c[1].selectbox("Proyecto", ["Todos"] + sorted(dg["PROYECTO"].unique()), key="gp")
         dg = dg if gp == "Todos" else dg[dg["PROYECTO"] == gp]
         gs = c[2].multiselect("Sección", [x for x in SECCIONES if x in set(dg["SECCION"])], key="gs")
         gq = c[3].multiselect("Persona", sorted(x for x in dg["PERSONA ASIGNADA"].unique() if x), key="gq")
         if gs: dg = dg[dg["SECCION"].isin(gs)]
         if gq: dg = dg[dg["PERSONA ASIGNADA"].isin(gq)]
+        gbase = dg.copy()
         dg = dg.assign(INI=pd.to_datetime(dg["FECHA DE INICIO"], errors="coerce"),
                        FIN=pd.to_datetime(dg["FECHA LIMITE"], errors="coerce"))
         ok = dg.dropna(subset=["INI", "FIN"])
         ok = ok[ok["FIN"] >= ok["INI"]].copy()
         st.caption(f"{len(ok)} actividades con ambas fechas · {len(dg) - len(ok)} sin fechas completas "
-                   "(captúralas en la pestaña Actividades o Carátula para que aparezcan).")
+                   "(prográmalas abajo en «Programar fechas»). 🔒 = bloqueada por una predecesora.")
         if not ok.empty:
-            ok["TAREA"] = ok["NOMBRE"] + "  [" + ok["PROYECTO"] + "]"
             ok["_o"] = ok["SECCION"].map({s: i for i, s in enumerate(SECCIONES)}).fillna(99)
             ok = ok.sort_values(["PROYECTO", "_o", "INI"])
+            ok["TAREA"] = (ok["BLOQUEADA POR"].map(lambda x: "🔒 " if x else "") + ok["NOMBRE"]
+                           + "  [" + ok["PROYECTO"] + "]")
+            ok["TAREA"] += ok.groupby("TAREA").cumcount().map(lambda n: "" if n == 0 else f" ({n + 1})")
             fig = px.timeline(ok, x_start="INI", x_end="FIN", y="TAREA", color="ESTADO",
-                              color_discrete_map=COLOR, labels=LAB, hover_data=["SECCION", "PERSONA ASIGNADA", "ENTREGADO A"])
+                              color_discrete_map=COLOR, labels=LAB,
+                              hover_data=["SECCION", "PERSONA ASIGNADA", "ENTREGADO A", "BLOQUEADA POR"])
             fig.update_yaxes(autorange="reversed", title=None, categoryorder="array",
                              categoryarray=list(ok["TAREA"]))
             hoy_s = dt.date.today().isoformat()
             fig.add_shape(type="line", x0=hoy_s, x1=hoy_s, y0=0, y1=1, yref="paper",
                           line=dict(color="red", dash="dash", width=2))
+            pos = {k: i for i, k in enumerate(ok["CLAVE"])}
+            ini_, fin_ = dict(zip(ok["CLAVE"], ok["INI"])), dict(zip(ok["CLAVE"], ok["FIN"]))
+            for k, ps in zip(ok["CLAVE"], ok["PREDECESORAS"]):
+                for p in str(ps).split(";"):
+                    if p in pos:
+                        choque = ini_[k] <= fin_[p]
+                        fig.add_shape(type="line", xref="x", yref="y", x0=fin_[p].isoformat(), y0=pos[p],
+                                      x1=ini_[k].isoformat(), y1=pos[k],
+                                      line=dict(color="#e53935" if choque else "#607d8b", width=1.4))
             fig.update_layout(height=max(400, 26 * len(ok) + 120), margin=dict(l=10, r=10, t=30, b=10))
             st.plotly_chart(fig, width="stretch")
-            st.caption("Línea roja = hoy. Las fechas se editan en Actividades o en la Carátula.")
+            st.caption("Línea roja punteada = hoy · líneas grises = dependencias · líneas rojas = dependencia con choque de fechas.")
+        # --- choques de fechas con predecesoras
+        _, n_ch = reprograma(df, solo=set(gbase.index))
+        if n_ch:
+            st.warning(f"⚠️ {n_ch} tarea(s) empiezan antes de que termine su predecesora.")
+            if st.button("🔄 Reprogramar sucesoras automáticamente"):
+                nuevo, _ = reprograma(df, solo=set(gbase.index))
+                guardar_validado(df, nuevo); st.rerun()
+        st.subheader("✏️ Programar fechas desde el Gantt")
+        if gbase.empty:
+            st.caption("No hay actividades con estos filtros.")
+        else:
+            with st.expander("⚡ Programación rápida (inicio + duración)", expanded=True):
+                et = etiquetas(gbase, proy=(gp == "Todos"))
+                tk = st.selectbox("Tarea", list(et), format_func=et.get, key="qt")
+                row = df[df["CLAVE"] == tk].iloc[0]
+                ini0, fin0 = row["FECHA DE INICIO"], row["FECHA LIMITE"]
+                dur0 = (fin0 - ini0).days + 1 if pd.notna(ini0) and pd.notna(fin0) and fin0 >= ini0 else 7
+                c = st.columns(4)
+                qi = c[0].date_input("Inicio", value=ini0 if pd.notna(ini0) else dt.date.today(), key=f"qi_{tk}_{V}")
+                qd = c[1].number_input("Duración (días)", 1, 2000, int(dur0), key=f"qd_{tk}_{V}")
+                qm = c[2].checkbox("Mover sucesoras si chocan", True, key="qm")
+                if c[3].button("📌 Programar", type="primary"):
+                    nuevo = df.copy()
+                    nuevo.at[row.name, "FECHA DE INICIO"] = qi
+                    nuevo.at[row.name, "FECHA LIMITE"] = qi + dt.timedelta(days=int(qd) - 1)
+                    if qm:
+                        nuevo, _ = reprograma(nuevo)
+                    guardar_validado(df, nuevo); st.rerun()
+            ED = ["NOMBRE", "FECHA DE INICIO", "FECHA LIMITE", "ESTADO", "PERSONA ASIGNADA"]
+            ge = st.data_editor(gbase, key=f"ged_{V}", width="stretch", column_config=col_cfg(EST),
+                                column_order=["PROYECTO", "SECCION"] + ED[:4] + ["BLOQUEADA POR", "PERSONA ASIGNADA"],
+                                disabled=["PROYECTO", "SECCION", "BLOQUEADA POR"], height=380)
+            if st.button("💾 Guardar fechas", key="sv_g"):
+                nuevo = df.copy()
+                nuevo.loc[ge.index, ED] = ge[ED]
+                guardar_validado(df, nuevo); st.rerun()
+
+# ---------- DEPENDENCIAS ----------
+with td:
+    st.caption("Una tarea con predecesoras **no puede pasar a EN PROCESO, RE-PROCESO ni COMPLETADO** hasta que todas "
+               "sus predecesoras estén COMPLETADO o NO APLICA.")
+    if df.empty:
+        st.info("Sin datos todavía.")
+    else:
+        c = st.columns(2)
+        pm = c[0].selectbox("Municipio", muns, key="dpm")
+        pp = c[1].selectbox("Proyecto", sorted(df[df["MUNICIPIO"] == pm]["PROYECTO"].unique()), key="dpp")
+        P = dfv[(dfv["MUNICIPIO"] == pm) & (dfv["PROYECTO"] == pp)]
+        et = etiquetas(P)
+        t = st.selectbox("Tarea", list(et), format_func=et.get, key=f"dt_{pm}_{pp}")
+        act = [k for k in str(P.loc[P["CLAVE"] == t, "PREDECESORAS"].iloc[0]).split(";") if k in et]
+        nue = st.multiselect("Esta tarea NO puede iniciar hasta que se completen:", [k for k in et if k != t],
+                             default=act, format_func=et.get, key=f"dd_{t}_{V}")
+        if st.button("💾 Guardar dependencias", type="primary"):
+            ciclo = [et[k] for k in nue if t in ancestros(df, k)]
+            if ciclo:
+                st.error("Esto crearía un ciclo (dependencia circular) con: " + ", ".join(ciclo))
+            else:
+                n = df.copy()
+                n.loc[n["CLAVE"] == t, "PREDECESORAS"] = ";".join(nue)
+                guardar(n); st.rerun()
+        st.markdown("**⛓️ Encadenar una sección** (cada tarea depende de la anterior, en el orden de la lista)")
+        c = st.columns([3, 1])
+        sc = c[0].selectbox("Sección", list(dict.fromkeys(P["SECCION"])), key="dsc")
+        if c[1].button("Encadenar"):
+            ks, n = P[P["SECCION"] == sc]["CLAVE"].tolist(), df.copy()
+            for a, b in zip(ks, ks[1:]):
+                i = n.index[n["CLAVE"] == b][0]
+                ps = [x for x in str(n.at[i, "PREDECESORAS"]).split(";") if x]
+                n.at[i, "PREDECESORAS"] = ";".join(ps + ([a] if a not in ps else []))
+            guardar(n); st.rerun()
+        st.markdown("**Tareas con dependencias en este proyecto**")
+        st.dataframe(P[P["PREDECESORAS"] != ""][["SECCION", "NOMBRE", "ESTADO", "DEPENDE DE", "BLOQUEADA POR"]],
+                     width="stretch", hide_index=True)
 
 # ---------- 4. RESUMEN ----------
 with t4:
