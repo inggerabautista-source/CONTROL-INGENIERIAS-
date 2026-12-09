@@ -4,29 +4,33 @@ import pandas as pd, streamlit as st, plotly.express as px
 st.set_page_config(page_title="Control de Proyectos", page_icon="🏗️", layout="wide")
 DATA, CFG = "tareas.csv", "config.json"
 COLS = ["MUNICIPIO", "PROYECTO", "SECCION", "NOMBRE", "FECHA DE INICIO", "FECHA LIMITE", "ESTADO",
-        "PERSONA ASIGNADA", "ENTREGADO A", "ULTIMO COMENTARIO", "LISTAS", "ID-INGSS", "RUTA"]
+        "PERSONA ASIGNADA", "ENTREGADO A", "ULTIMO COMENTARIO", "LISTAS", "ID-INGSS", "RUTA", "ID TAREA"]
 FECHAS = ["FECHA DE INICIO", "FECHA LIMITE"]
 OCULTAS = ["MUNICIPIO", "PROYECTO", "SECCION"]
 ESTADOS0 = ["SIN INICIAR", "DETENIDO", "EN PROCESO", "RE-PROCESO", "COMPLETADO", "NO APLICA"]
+LAB = {"ESTADO": "Estado", "n": "Actividades", "P": "Proyecto", "INI": "Inicio", "FIN": "Fin",
+       "TAREA": "Tarea", "SEMANA": "Semana", "PERSONA ASIGNADA": "Persona", "PROYECTO": "Proyecto"}
 OK, NA = "COMPLETADO", "NO APLICA"  # estados con significado especial en los cálculos
 COLOR = {"SIN INICIAR": "#9e9e9e", "DETENIDO": "#e53935", "EN PROCESO": "#1e88e5",
          "RE-PROCESO": "#fb8c00", "COMPLETADO": "#43a047", "NO APLICA": "#cfd8dc"}
 
 PLANTILLA_TXT = """
-#ADMINISTRACION DE PROYECTO
+#Administración de proyecto
 Carpeta oficial en el servidor (S)|ACC / Autodesk Construction Cloud|Cotizaciones Autorizadas|Acuerdos firmados (Externos)|Propeller|Sobrevuelos|KMZ - Límite de propiedad|KMZ - Planimetría|Planeación de fechas de proyecto ( Gantt Baseline)
-#PRELIMINARES
+#Preliminares
 Planimetría (Visto bueno)|Presupuesto Paramétrico|Presupuesto Base|Asignación Programada|Inicio de obra [Indicar Mes y Año]
-#GESTORIA DE SERVICIOS
+#Gestoría de servicios
 S.A.D.M.|C.F.E.|C.F.E.|Alumbrado público|Gas natural|Voz y datos|Permisos federales / estatales|Municipales
-#ESTUDIOS
+#Estudios
 Levantamiento para rectificación del límite de propiedad|Topografía|Mecánica de suelos|Diseño de pavimentos y Estudio geotécnico|Hidrológico e hidráulico|Movilidad [Antes estudio de impacto vial]|Impacto urbano regional|Geofísico|Geológico|Geohidrológico|Diseño estructural de muros de contención y bardas|Diseño estructural de obras pluviales|Estudio de vibraciones por compactación|Validación de pavimentos|Aforo de pozo y estudio de calidad del agua
-#INFRAESTRUCTURA
+#Infraestructura Primaria
 Infraestructura de agua potable|Tanques de almacenamiento de agua potable|Estación de bombeo [Agua Potable]|Planta potabilizadora de agua|Infraestructura de drenaje sanitario|Planta de tratamiento de aguas residuales [PTAR]|Cárcamo de bombeo [Sanitario]|Infraestructura pluvial
-#PROYECTOS EJECUTIVOS
-Plano de topografía|Rasantes para urbanización|Volumetría de vialidades|1er Entrega Infraworks|Volumetría de plataformas|Red de drenaje pluvial y escurrimientos superficiales|Diseño de bombeos e intersecciones|Diseño de pavimentos y cordones|Red de drenaje sanitario|Red de agua potable|2da Entrega Infraworks|Visto Bueno del equipamiento urbano (Pórtico, hito y palapa)|Volumetría de áreas verdes y equipamiento|Pantallas de muros de contención|Muros de contención y barda perimetral|Muros de contención entre plataformas (Solo si aplica)|Trazo de manzanas|Trazo de lotes|Trazo de red eléctrica (M.T y B.T)|Trazo de red de alumbrado público|Trazo de red de gas natural|Trazo de red de voz y datos|Cruce de ingenierías|Cruce de cimentaciones y equipamientos municipales|Verificación del trazo de lotes y manzanas con autorizado ejecutivo y ventas|3er Entrega Infraworks (Final)
-#MUNICIPALIZACION
+#Proyectos Ejecutivos
+Plano de topografía|Rasantes para urbanización|Volumetría de vialidades|1er Entrega Infraworks|Volumetría de plataformas|Red de drenaje pluvial y escurrimientos superficiales|Diseño de bombeos e intersecciones|Diseño de pavimentos y cordones|Red de drenaje sanitario|Red de agua potable|2da Entrega Infraworks|Visto Bueno del equipamiento urbano (Pórtico, hito y palapa)|Volumetría de áreas verdes y equipamiento|Pantallas de muros de contención|Muros de contención y barda perimetral|Muros de contención entre plataformas (Solo si aplica)|Trazo de manzanas|Trazo de lotes|Trazo de red eléctrica (M.T y B.T)|Trazo de red de alumbrado público|Trazo de red de gas natural|Trazo de red de voz y datos|Cruce de ingenierías|Cruce de cimentaciones y equipamientos municipales|Verificación del trazo de lotes y manzanas con autorizado ejecutivo y ventas|3er Entrega Infraworks (Final)|Entrega ejecutiva de lotes y servicios
+#Municipalización
 Terminación de ejecución de obra|Tiro de segunda etapa de carpeta asfaltica|Señalización y pintura|Recopilación de pruebas de laboratorio de vialidades|Dictamen de entrega recepción de pavimentos (Solicitud al Perito)|Constancia de municipalización
+#Tareas Especiales
+Sondeos de Manzana para calculo de cimentación de viviendas.
 """
 PLANTILLA, _sec = {}, None
 for ln in PLANTILLA_TXT.strip().splitlines():
@@ -35,6 +39,99 @@ for ln in PLANTILLA_TXT.strip().splitlines():
     else:
         PLANTILLA[_sec] = ln.split("|")
 SECCIONES = list(PLANTILLA)
+
+
+def norm(x):
+    t = str(x).strip().upper()
+    for a, b in zip("ÁÉÍÓÚÜ", "AEIOUU"):
+        t = t.replace(a, b)
+    return t
+
+
+SEC_CANON = {norm(s): s for s in SECCIONES}
+# Encabezados de la plantilla (Plantilla_ingenierias.xlsx) y su equivalente interno
+ENC = ["Task ID", "Task Name", "Start Date", "Due Date", "Status", "Assignee", "Entregado A (labels)",
+       "Latest Comment", "Lists", "ID-INGS (number)"]
+ENC_COL = ["ID TAREA", "NOMBRE", "FECHA DE INICIO", "FECHA LIMITE", "ESTADO", "PERSONA ASIGNADA",
+           "ENTREGADO A", "ULTIMO COMENTARIO", "LISTAS", "ID-INGSS"]
+ALIAS = {norm(a): b for a, b in zip(ENC, ENC_COL)}
+ALIAS.update({"ID": "ID TAREA", "NOMBRE DE TAREA": "NOMBRE", "FECHA INICIO": "FECHA DE INICIO",
+              "FECHA DE ENTREGA": "FECHA LIMITE", "RESPONSABLE": "PERSONA ASIGNADA", "ID-INGS": "ID-INGSS",
+              "ID INGSS": "ID-INGSS"})
+ALIAS.update({norm(c): c for c in COLS})
+
+
+def leer_excel(f, nombre):
+    """Lee la plantilla (secciones como títulos + encabezados repetidos) o una tabla plana."""
+    f.seek(0)
+    raw = (pd.read_csv(f, header=None, dtype=object) if nombre.lower().endswith(".csv")
+           else pd.read_excel(f, header=None, dtype=object))
+    cols, sec, filas = None, "", []
+    for _, r in raw.iterrows():
+        v = ["" if pd.isna(x) else x for x in r]
+        mapa = [ALIAS.get(norm(x)) if isinstance(x, str) else None for x in v]
+        if sum(m is not None for m in mapa) >= 3:  # fila de encabezados
+            cols = mapa
+            continue
+        llenos = [x for x in v if str(x).strip()]
+        if not llenos:
+            continue
+        if len(llenos) == 1 and str(v[0]).strip() and (cols is None or cols[0] != "NOMBRE"):  # título de sección
+            sec = SEC_CANON.get(norm(v[0]), str(v[0]).strip())
+            continue
+        if cols is None:
+            continue
+        fila = {c: "" for c in COLS}
+        for m, x in zip(cols, v):
+            if m:
+                fila[m] = x
+        if str(fila["NOMBRE"]).strip():
+            if not str(fila["SECCION"]).strip():
+                fila["SECCION"] = sec
+            filas.append(fila)
+    return pd.DataFrame(filas, columns=COLS)
+
+
+def plantilla_df(mun="", pry="Nombre del proyecto"):
+    return pd.DataFrame([dict(zip(COLS, [""] * len(COLS)), MUNICIPIO=mun, PROYECTO=pry, SECCION=s, NOMBRE=n,
+                              ESTADO=ESTADOS0[0], LISTAS=pry) for s, it in PLANTILLA.items() for n in it])
+
+
+def excel_proyecto(d):
+    """Genera un Excel con el mismo formato de Plantilla_ingenierias.xlsx."""
+    from io import BytesIO
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Tasks"
+    ws.append([])
+    for s in SECCIONES + [x for x in d["SECCION"].unique() if x not in SECCIONES]:
+        sub = d[d["SECCION"] == s]
+        if sub.empty:
+            continue
+        ws.append([s])
+        ws.cell(ws.max_row, 1).font = Font(bold=True, size=13)
+        ws.append(ENC)
+        for c in ws[ws.max_row]:
+            c.font = Font(bold=True, color="FFFFFF")
+            c.fill = PatternFill("solid", fgColor="1F4E78")
+        for _, r in sub.iterrows():
+            fila = []
+            for c in ENC_COL:
+                x = r[c]
+                x = None if (x is None or (not isinstance(x, str) and pd.isna(x))) else x
+                if c == "ID-INGSS" and isinstance(x, str) and x.isdigit():
+                    x = int(x)
+                fila.append(x)
+            ws.append(fila)
+            for i in (3, 4):
+                ws.cell(ws.max_row, i).number_format = "DD/MM/YYYY"
+    for col, w in zip("ABCDEFGHIJ", [12, 60, 13, 13, 14, 28, 20, 45, 30, 12]):
+        ws.column_dimensions[col].width = w
+    b = BytesIO()
+    wb.save(b)
+    return b.getvalue()
 
 
 # ---------- datos ----------
@@ -108,7 +205,7 @@ def filtrar(d):
 
 
 t1, t2, t3, tg, t4, t5 = st.tabs(["📊 Indicadores", "🗂️ Carátula por municipio", "📝 Actividades",
-                                  "📈 Gantt", "📅 Resumen trimestral / semanal", "⚙️ Configuración"])
+                                  "📈 Diagrama de Gantt", "📅 Resumen trimestral / semanal", "⚙️ Configuración"])
 
 # ---------- 1. INDICADORES ----------
 with t1:
@@ -126,17 +223,17 @@ with t1:
         e = d["ESTADO"].value_counts().reset_index()
         e.columns = ["ESTADO", "n"]
         g1.plotly_chart(px.pie(e, names="ESTADO", values="n", hole=.45, color="ESTADO",
-                               color_discrete_map=COLOR, title="Por estado"), width="stretch")
+                               color_discrete_map=COLOR, labels=LAB, title="Por estado"), width="stretch")
         av = pd.DataFrame([{"P": f"{m} / {p}", "Avance %": avance(g)}
                            for (m, p), g in d.groupby(["MUNICIPIO", "PROYECTO"])])
         g2.plotly_chart(px.bar(av, x="Avance %", y="P", orientation="h", range_x=[0, 100],
-                               title="Avance por proyecto"), width="stretch")
+                               title="Avance por proyecto", labels=LAB), width="stretch")
         pe = d[d["PERSONA ASIGNADA"] != ""].groupby(["PERSONA ASIGNADA", "ESTADO"]).size().reset_index(name="n")
         pp = d.groupby(["PROYECTO", "ESTADO"]).size().reset_index(name="n")
         g3, g4 = st.columns(2)
-        g3.plotly_chart(px.bar(pe, x="PERSONA ASIGNADA", y="n", color="ESTADO", color_discrete_map=COLOR,
+        g3.plotly_chart(px.bar(pe, x="PERSONA ASIGNADA", y="n", color="ESTADO", color_discrete_map=COLOR, labels=LAB,
                                title="Por persona"), width="stretch")
-        g4.plotly_chart(px.bar(pp, x="PROYECTO", y="n", color="ESTADO", color_discrete_map=COLOR,
+        g4.plotly_chart(px.bar(pp, x="PROYECTO", y="n", color="ESTADO", color_discrete_map=COLOR, labels=LAB,
                                title="Por proyecto y estado"), width="stretch")
         v = vencidas(d)
         if len(v):
@@ -223,7 +320,7 @@ with tg:
             ok["_o"] = ok["SECCION"].map({s: i for i, s in enumerate(SECCIONES)}).fillna(99)
             ok = ok.sort_values(["PROYECTO", "_o", "INI"])
             fig = px.timeline(ok, x_start="INI", x_end="FIN", y="TAREA", color="ESTADO",
-                              color_discrete_map=COLOR, hover_data=["SECCION", "PERSONA ASIGNADA", "ENTREGADO A"])
+                              color_discrete_map=COLOR, labels=LAB, hover_data=["SECCION", "PERSONA ASIGNADA", "ENTREGADO A"])
             fig.update_yaxes(autorange="reversed", title=None, categoryorder="array",
                              categoryarray=list(ok["TAREA"]))
             hoy_s = dt.date.today().isoformat()
@@ -251,7 +348,7 @@ with t4:
         st.dataframe(piv, width="stretch")
         rq["SEMANA"] = pd.to_datetime(rq["FECHA LIMITE"]).dt.isocalendar().week.astype(int)
         w = rq.groupby(["SEMANA", "ESTADO"]).size().reset_index(name="n")
-        st.plotly_chart(px.bar(w, x="SEMANA", y="n", color="ESTADO", color_discrete_map=COLOR,
+        st.plotly_chart(px.bar(w, x="SEMANA", y="n", color="ESTADO", color_discrete_map=COLOR, labels=LAB,
                                title="Entregas por semana del año"), width="stretch")
         st.download_button("⬇️ Descargar resumen (CSV)", rq.to_csv(index=False).encode("utf-8-sig"),
                            f"resumen_T{q}_{y}.csv")
@@ -274,49 +371,60 @@ with t5:
         if st.form_submit_button("Crear proyecto") and nm and npry:
             filas = [{"MUNICIPIO": nm, "PROYECTO": npry, "SECCION": s, "NOMBRE": n, "FECHA DE INICIO": ni,
                       "FECHA LIMITE": None, "ESTADO": EST[0], "PERSONA ASIGNADA": nres, "ENTREGADO A": "",
-                      "ULTIMO COMENTARIO": "", "LISTAS": "", "ID-INGSS": "", "RUTA": ""}
+                      "ULTIMO COMENTARIO": "", "LISTAS": npry, "ID-INGSS": "", "ID TAREA": "", "RUTA": ""}
                      for s, items in PLANTILLA.items() for n in items]
             guardar(pd.concat([df, pd.DataFrame(filas)], ignore_index=True))
             st.success("Proyecto creado"); st.rerun()
-    st.subheader("📥 Alimentar desde Excel / CSV")
-    st.markdown("1) Descarga la plantilla, 2) llénala (una fila por actividad), 3) súbela aquí. "
-                "Si tu archivo **no trae** MUNICIPIO/PROYECTO/SECCION, indícalos abajo y se aplican a todas las filas.")
-    from io import BytesIO
-    ej = pd.DataFrame([
-        ["Tijuana", "Residencial Alba", "ESTUDIOS", "Topografía", "2026-01-12", "2026-02-13", "EN PROCESO",
-         "Ana López", "Dirección", "Se levantó el 60%", "", "ING-001", "S:\\Proyectos\\Alba\\Topografia"],
-        ["Tijuana", "Residencial Alba", "ESTUDIOS", "Mecánica de suelos", "2026-02-01", "2026-03-15", "SIN INICIAR",
-         "Luis Pérez", "", "Pendiente cotización", "", "ING-002", "https://acc.autodesk.com/..."],
-        ["Mexicali", "Parque Sol", "PRELIMINARES", "Presupuesto Base", "2026-03-02", "2026-03-27", "COMPLETADO",
-         "Ana López", "Compras", "Entregado", "", "ING-010", ""]], columns=COLS)
-    buf = BytesIO()
-    ej.to_excel(buf, index=False, sheet_name="Actividades")
-    st.download_button("⬇️ Descargar plantilla Excel (con ejemplo)", buf.getvalue(), "plantilla_actividades.xlsx")
-    xf = st.file_uploader("Subir Excel o CSV", type=["xlsx", "xls", "csv"], key="xf")
+    st.subheader("📥 Cargar desde tu plantilla de Excel")
+    st.markdown("Usa el mismo formato de **Plantilla_ingenierias.xlsx** (títulos de sección, encabezados *Task ID, Task Name, "
+                "Start Date, Due Date, Status, Assignee, Entregado A, Latest Comment, Lists, ID-INGS*). "
+                "El **proyecto** se toma de la columna *Lists* (primer nombre). El **municipio** no viene en la plantilla: escríbelo abajo.")
+    st.download_button("⬇️ Descargar plantilla en blanco", excel_proyecto(plantilla_df()), "Plantilla_ingenierias.xlsx")
+    xf = st.file_uploader("Sube tu archivo Excel (.xlsx) o CSV", type=["xlsx", "csv"], key="xf")
     c = st.columns(3)
-    dmun, dpry = c[0].text_input("Municipio por defecto"), c[1].text_input("Proyecto por defecto")
+    dmun = c[0].text_input("Municipio del archivo")
+    dpry = c[1].text_input("Proyecto (opcional; vacío = columna Lists)")
     modo = c[2].radio("Modo", ["Agregar", "Reemplazar todo"], horizontal=True)
     if xf is not None:
-        raw = pd.read_csv(xf, dtype=str) if xf.name.lower().endswith(".csv") else pd.read_excel(xf, dtype=str)
-        norm = lambda x: str(x).strip().upper().replace("Í", "I").replace("Ó", "O").replace("É", "E").replace("Á", "A").replace("Ú", "U")
-        raw.columns = [norm(x) for x in raw.columns]
-        raw = raw.rename(columns={"ULTIMO COMENTARIO": "ULTIMO COMENTARIO", "ID INGSS": "ID-INGSS", "ID_INGSS": "ID-INGSS",
-                                  "FECHA INICIO": "FECHA DE INICIO", "FECHA LIMITE": "FECHA LIMITE", "RESPONSABLE": "PERSONA ASIGNADA"})
-        nuevo = pd.DataFrame({c_: raw[c_] if c_ in raw else "" for c_ in COLS}).fillna("")
-        if dmun: nuevo.loc[nuevo["MUNICIPIO"] == "", "MUNICIPIO"] = dmun
-        if dpry: nuevo.loc[nuevo["PROYECTO"] == "", "PROYECTO"] = dpry
-        nuevo.loc[nuevo["SECCION"] == "", "SECCION"] = "SIN SECCION"
-        nuevo["ESTADO"] = nuevo["ESTADO"].str.strip().str.upper()
-        malos = ~nuevo["ESTADO"].isin(EST)
-        nuevo.loc[malos, "ESTADO"] = EST[0]
-        for c_ in FECHAS:
-            nuevo[c_] = pd.to_datetime(nuevo[c_], errors="coerce", dayfirst=True).dt.date
-        st.dataframe(nuevo.head(20), width="stretch", hide_index=True)
-        st.caption(f"{len(nuevo)} filas listas · {int(malos.sum())} con estado no reconocido (se pusieron en '{EST[0]}') · "
-                   f"{int((nuevo['MUNICIPIO'] == '').sum())} sin municipio.")
-        if st.button("✅ Importar", type="primary"):
-            guardar(nuevo if modo == "Reemplazar todo" else pd.concat([df, nuevo], ignore_index=True))
-            st.success("Importado"); st.rerun()
+        nuevo = leer_excel(xf, xf.name)
+        if nuevo.empty:
+            st.error("No se encontraron actividades en el archivo. Revisa que tenga los encabezados de la plantilla.")
+        else:
+            for c_ in nuevo.columns:
+                if c_ not in FECHAS:
+                    nuevo[c_] = nuevo[c_].map(lambda x: str(x).strip()).str.replace(r"\.0$", "", regex=True)
+            if dmun: nuevo.loc[nuevo["MUNICIPIO"] == "", "MUNICIPIO"] = dmun
+            if dpry: nuevo.loc[nuevo["PROYECTO"] == "", "PROYECTO"] = dpry
+            sin = nuevo["PROYECTO"] == ""
+            nuevo.loc[sin, "PROYECTO"] = nuevo.loc[sin, "LISTAS"].str.split(",").str[0].str.strip()
+            ruta = (nuevo["RUTA"] == "") & nuevo["ULTIMO COMENTARIO"].str.match(r"^(S:\\|\\\\|https?://)", case=False)
+            nuevo.loc[ruta, "RUTA"] = nuevo.loc[ruta, "ULTIMO COMENTARIO"]
+            nuevo["ESTADO"] = nuevo["ESTADO"].str.upper()
+            malos = ~nuevo["ESTADO"].isin(EST)
+            nuevo.loc[malos, "ESTADO"] = EST[0]
+            for c_ in FECHAS:
+                nuevo[c_] = pd.to_datetime(nuevo[c_].replace("", None), errors="coerce", dayfirst=True).dt.date
+            st.dataframe(nuevo.drop(columns=["ID TAREA"]).head(15), width="stretch", hide_index=True)
+            falta_mun = int((nuevo["MUNICIPIO"] == "").sum())
+            st.caption(f"{len(nuevo)} actividades · {nuevo['PROYECTO'].nunique()} proyecto(s): "
+                       f"{', '.join(sorted(nuevo['PROYECTO'].unique()))} · {int(malos.sum())} con estado no reconocido "
+                       f"(se pusieron en '{EST[0]}').")
+            if falta_mun:
+                st.warning("Escribe el **Municipio** del archivo para poder importar.")
+            if modo == "Reemplazar todo":
+                st.warning("«Reemplazar todo» borra lo que ya tienes. Descarga antes un respaldo.")
+            if st.button("✅ Importar", type="primary", disabled=bool(falta_mun)):
+                guardar(nuevo if modo == "Reemplazar todo" else pd.concat([df, nuevo], ignore_index=True))
+                st.success("Importación terminada"); st.rerun()
+    st.subheader("📤 Exportar un proyecto a Excel (misma plantilla)")
+    if muns:
+        c = st.columns(2)
+        em = c[0].selectbox("Municipio", muns, key="xm")
+        ep = c[1].selectbox("Proyecto", sorted(df[df["MUNICIPIO"] == em]["PROYECTO"].unique()), key="xp")
+        st.download_button("⬇️ Descargar Excel del proyecto",
+                           excel_proyecto(df[(df["MUNICIPIO"] == em) & (df["PROYECTO"] == ep)]), f"{ep}.xlsx")
+    else:
+        st.caption("Aún no hay proyectos para exportar.")
     st.subheader("🎨 Estados (uno por línea)")
     txt = st.text_area("Estados", "\n".join(EST), height=150)
     st.caption(f"Los cálculos de avance usan '{OK}' y '{NA}'; si los renombras, cambia OK/NA al inicio de app.py.")
