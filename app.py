@@ -55,7 +55,7 @@ def escribir_vistas(v):
     json.dump(v, open(VISTAS, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
 
 
-VIEW_KEYS = ["f_anio", "f_trim", "f_mun", "gm", "gp", "gs", "gq"]
+VIEW_KEYS = ["f_anio", "f_trim", "f_mun", "f_sec", "gm", "gp", "gs", "gq"]
 
 
 def abrir_vista(nombre):
@@ -89,7 +89,7 @@ ESTADOS0 = ["SIN INICIAR", "DETENIDO", "EN PROCESO", "RE-PROCESO", "COMPLETADO",
 LAB = {"ESTADO": "Estado", "n": "Actividades", "P": "Proyecto", "INI": "Inicio", "FIN": "Fin",
        "TAREA": "Tarea", "SEMANA": "Semana", "PERSONA ASIGNADA": "Persona", "PROYECTO": "Proyecto"}
 OK, NA = "COMPLETADO", "NO APLICA"  # estados con significado especial en los cálculos
-COLOR = {"SIN INICIAR": "#9e9e9e", "DETENIDO": "#e53935", "EN PROCESO": "#1e88e5",
+COLOR = {"PARTIDA": "#37474f", "SIN INICIAR": "#9e9e9e", "DETENIDO": "#e53935", "EN PROCESO": "#1e88e5",
          "RE-PROCESO": "#fb8c00", "COMPLETADO": "#43a047", "NO APLICA": "#cfd8dc"}
 
 PLANTILLA_TXT = """
@@ -127,6 +127,7 @@ def norm(x):
 
 
 SEC_CANON = {norm(s): s for s in SECCIONES}
+SEC_CANON["INFRAESTRUCTURA"] = "Infraestructura Primaria"
 # Encabezados de la plantilla (Plantilla_ingenierias.xlsx) y su equivalente interno
 ENC = ["Task ID", "Task Name", "Start Date", "Due Date", "Status", "Assignee", "Entregado A (labels)",
        "Latest Comment", "Lists", "ID-INGS (number)"]
@@ -220,6 +221,7 @@ def cargar():
             df[c] = ""
     for c in FECHAS:
         df[c] = pd.to_datetime(df[c], errors="coerce").dt.date
+    df["SECCION"] = df["SECCION"].map(lambda x: SEC_CANON.get(norm(x), x))
     if len(df) and (df["CLAVE"].isin(["", "nan"])).any():
         df = asegurar_claves(df)
         df[COLS].to_csv(DATA, index=False)
@@ -554,6 +556,9 @@ st.session_state.setdefault("f_anio", dt.date.today().year)
 anio = st.sidebar.selectbox("Año", ["Todos"] + anios, key="f_anio")
 trim = st.sidebar.selectbox("Trimestre", ["Todos", 1, 2, 3, 4], key="f_trim")
 f_mun = st.sidebar.multiselect("Municipio", muns, key="f_mun")
+secs_all = SECCIONES + [x for x in df["SECCION"].unique() if x and x not in SECCIONES]
+_san("f_sec", secs_all, True)
+f_sec = st.sidebar.multiselect("Partida", secs_all, key="f_sec")
 with st.sidebar.expander("💾 Mi vista"):
     st.caption("Guarda tus filtros (año, trimestre, municipio y filtros del Gantt).")
     nv = st.text_input("Nombre de la vista", key="nv")
@@ -585,6 +590,8 @@ def filtrar(d):
         m &= f.dt.quarter == trim
     if f_mun:
         m &= d["MUNICIPIO"].isin(f_mun)
+    if f_sec:
+        m &= d["SECCION"].isin(f_sec)
     return d[m]
 
 
@@ -620,6 +627,16 @@ with t1:
                                title="Por persona"), width="stretch")
         g4.plotly_chart(px.bar(pp, x="PROYECTO", y="n", color="ESTADO", color_discrete_map=COLOR, labels=LAB,
                                title="Por proyecto y estado"), width="stretch")
+        orden = [x for x in secs_all if x in set(d["SECCION"])]
+        pa = d.groupby(["SECCION", "ESTADO"]).size().reset_index(name="n")
+        h1, h2 = st.columns([3, 2])
+        h1.plotly_chart(px.bar(pa, x="SECCION", y="n", color="ESTADO", color_discrete_map=COLOR,
+                               labels={**LAB, "SECCION": "Partida"}, title="Por partida y estado",
+                               category_orders={"SECCION": orden}), width="stretch")
+        h2.markdown("**Avance por partida**")
+        h2.dataframe(pd.DataFrame([{"Partida": x, "Actividades": len(g), "Completadas": int((g["ESTADO"] == OK).sum()),
+                                    "Avance %": avance(g)} for x in orden for g in [d[d["SECCION"] == x]]]),
+                     hide_index=True, width="stretch")
         v = vencidas(d)
         if len(v):
             st.subheader("⏰ Actividades vencidas")
@@ -644,12 +661,13 @@ with t2:
         dp = dfv[(dfv["MUNICIPIO"] == mun) & (dfv["PROYECTO"] == proy)]
         modo_c = st.radio("Modo", ["✏️ Editar", "🔎 Ver detalle (clic en una fila)"], horizontal=True, key="mc")
         editando = modo_c.startswith("✏️")
+        abrir_c = st.checkbox("Abrir todas las partidas", False, key="cab")
         editados = []
         for s in SECCIONES + [x for x in dp["SECCION"].unique() if x not in SECCIONES]:
             sub = dp[dp["SECCION"] == s]
             if sub.empty:
                 continue
-            with st.expander(f"{s} — {avance(sub)}%  ({len(sub)} act.)"):
+            with st.expander(f"{s} — {avance(sub)}%  ({len(sub)} act.)", expanded=abrir_c):
                 if editando:
                     editados.append(st.data_editor(sub, key=f"e_{mun}_{proy}_{s}_{V}", num_rows="dynamic",
                                                    column_order=VIS, column_config=col_cfg(EST), disabled=CALC,
@@ -678,17 +696,46 @@ with t3:
     if fe: sub = sub[sub["ESTADO"].isin(fe)]
     if fq: sub = sub[sub["PERSONA ASIGNADA"].isin(fq)]
     if solo_v: sub = vencidas(sub)
-    modo_a = st.radio("Modo", ["✏️ Editar", "🔎 Ver detalle (clic en una fila)"], horizontal=True, key="ma")
-    if modo_a.startswith("✏️"):
+    c = st.columns([2, 1, 1])
+    modo_a = c[0].radio("Modo", ["✏️ Editar", "🔎 Ver detalle (clic en una fila)"], horizontal=True, key="ma")
+    agrupar = c[1].checkbox("Agrupar por partida", True, key="ag")
+    abrir_a = c[2].checkbox("Abrir todas las partidas", False, key="aab")
+    editando_a = modo_a.startswith("✏️")
+    cols_a = ["MUNICIPIO", "PROYECTO"] + ([] if agrupar else ["SECCION"]) + VIS
+    if not editando_a:
+        st.caption("Haz clic en una fila para abrir el detalle de la tarea (resumen, subtareas y notas).")
+    elif not agrupar:
         st.caption(f"{len(sub)} actividades · edita directamente en la tabla (puedes agregar filas con ➕)")
+    if agrupar:
+        st.caption(f"{len(sub)} actividades agrupadas por partida"
+                   + (" · edita en cada partida y pulsa Guardar (filas nuevas con ➕: indica municipio y proyecto)" if editando_a else ""))
+        editados_a = []
+        for s_ in secs_all + ([""] if (sub["SECCION"] == "").any() else []):
+            g_ = sub[sub["SECCION"] == s_]
+            if g_.empty:
+                continue
+            with st.expander(f"{s_ or '(Sin partida)'} — {avance(g_)}%  ({len(g_)} act.)", expanded=abrir_a):
+                if editando_a:
+                    editados_a.append((s_, st.data_editor(g_, key=f"all_{s_}_{V}", num_rows="dynamic", disabled=CALC,
+                                                          column_config=col_cfg(EST), column_order=cols_a, width="stretch")))
+                else:
+                    lista_seleccionable(g_, f"act_{s_}", cols_a)
+        if editando_a and st.button("💾 Guardar cambios", type="primary", key="sv_all"):
+            partes = []
+            for s_, e_ in editados_a:
+                e_ = e_.drop(columns=CALC, errors="ignore").copy()
+                e_["SECCION"] = e_["SECCION"].replace("", pd.NA).fillna(s_)
+                partes.append(e_)
+            guardar_validado(df, pd.concat([df.drop(sub.index)] + partes, ignore_index=True))
+            st.rerun()
+    elif editando_a:
         ed = st.data_editor(sub, key=f"all_{V}", num_rows="dynamic", column_config=col_cfg(EST), disabled=CALC,
-                            column_order=["MUNICIPIO", "PROYECTO", "SECCION"] + VIS, width="stretch", height=520)
-        if st.button("💾 Guardar cambios", type="primary", key="sv_all"):
+                            column_order=cols_a, width="stretch", height=520)
+        if st.button("💾 Guardar cambios", type="primary", key="sv_all2"):
             guardar_validado(df, pd.concat([df.drop(sub.index), ed.drop(columns=CALC, errors="ignore")], ignore_index=True))
             st.rerun()
     else:
-        st.caption("Haz clic en una fila para abrir el detalle de la tarea (resumen, subtareas y notas).")
-        lista_seleccionable(sub, "act", ["MUNICIPIO", "PROYECTO", "SECCION"] + VIS)
+        lista_seleccionable(sub, "act", cols_a)
 
 # ---------- GANTT ----------
 with tg:
@@ -723,6 +770,16 @@ with tg:
             ok["TAREA"] += ok.groupby("TAREA").cumcount().map(lambda n: "" if n == 0 else f" ({n + 1})")
             ok["SEM. INICIO"] = ok["INI"].dt.isocalendar().week.astype(int)
             ok["SEM. FIN"] = ok["FIN"].dt.isocalendar().week.astype(int)
+            grupos = []
+            for (pry_, sec_), g_ in ok.groupby(["PROYECTO", "SECCION"], sort=False):
+                grupos.append(pd.DataFrame([{
+                    "TAREA": f"▌ {sec_ or '(Sin partida)'}" + (f" · {pry_}" if gp == "Todos" else "") + f"  ({avance(gbase[(gbase['PROYECTO'] == pry_) & (gbase['SECCION'] == sec_)])}%)",
+                    "INI": g_["INI"].min(), "FIN": g_["FIN"].max(), "ESTADO": "PARTIDA", "CLAVE": "", "NOMBRE": sec_,
+                    "PROYECTO": pry_, "SECCION": sec_, "PREDECESORAS": "", "TAREA PADRE": "", "BLOQUEADA POR": "",
+                    "PERSONA ASIGNADA": "", "ENTREGADO A": "", "SEM. INICIO": int(g_["SEM. INICIO"].min()),
+                    "SEM. FIN": int(g_["SEM. FIN"].max())}]))
+                grupos.append(g_)
+            ok = pd.concat(grupos, ignore_index=True)
             fig = px.timeline(ok, x_start="INI", x_end="FIN", y="TAREA", color="ESTADO",
                               color_discrete_map=COLOR, labels=LAB, custom_data=["CLAVE"],
                               hover_data=["SEM. INICIO", "SEM. FIN", "SECCION", "PERSONA ASIGNADA", "ENTREGADO A", "BLOQUEADA POR"])
@@ -754,7 +811,7 @@ with tg:
                 k_ = (cd[0] if cd else None) or dict(zip(ok["TAREA"], ok["CLAVE"])).get(pts[0].get("y"))
                 if k_:
                     abrir_detalle(k_)
-            st.caption("Haz clic en una barra para abrir el detalle de la tarea · arriba: número de semana (S) y fecha del lunes · línea roja punteada = hoy · líneas grises = dependencias · líneas rojas = dependencia con choque de fechas.")
+            st.caption("Las barras oscuras (▌) resumen cada partida · haz clic en una barra para abrir el detalle de la tarea · arriba: número de semana (S) y fecha del lunes · línea roja punteada = hoy · líneas grises = dependencias · líneas rojas = dependencia con choque de fechas.")
         # --- choques de fechas con predecesoras
         _, n_ch = reprograma(df, solo=set(gbase.index))
         if n_ch:
