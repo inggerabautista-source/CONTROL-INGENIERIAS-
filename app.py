@@ -1,9 +1,81 @@
-import json, os, uuid, datetime as dt
+import json, os, shutil, uuid, datetime as dt
 from collections import Counter
 import pandas as pd, streamlit as st, plotly.express as px
 
 st.set_page_config(page_title="Control de Proyectos", page_icon="🏗️", layout="wide")
-DATA, CFG = "tareas.csv", "config.json"
+BASE = os.path.dirname(os.path.abspath(__file__))
+AJUSTES = os.path.join(BASE, "ajustes_app.json")
+
+
+def _carpeta_datos():
+    """Carpeta donde se guardan los datos: variable CONTROL_DATA_DIR > ajustes_app.json > C:\\ControlProyectos."""
+    p = os.environ.get("CONTROL_DATA_DIR", "")
+    if not p and os.path.exists(AJUSTES):
+        try:
+            p = json.load(open(AJUSTES, encoding="utf-8")).get("carpeta", "")
+        except Exception:
+            p = ""
+    if not p:
+        p = r"C:\ControlProyectos" if os.name == "nt" else os.path.join(BASE, "datos")
+    try:
+        os.makedirs(p, exist_ok=True)
+    except Exception:
+        p = os.path.join(BASE, "datos")
+        os.makedirs(p, exist_ok=True)
+    return p
+
+
+CARPETA = _carpeta_datos()
+DATA, CFG = os.path.join(CARPETA, "tareas.csv"), os.path.join(CARPETA, "config.json")
+VISTAS = os.path.join(CARPETA, "vistas.json")
+for _f in ("tareas.csv", "config.json"):  # migra datos de versiones anteriores (junto a app.py)
+    if os.path.exists(os.path.join(BASE, _f)) and not os.path.exists(os.path.join(CARPETA, _f)):
+        shutil.copy(os.path.join(BASE, _f), os.path.join(CARPETA, _f))
+
+
+def respaldo():
+    """Copia automática de tareas.csv antes de cada guardado (conserva los últimos 30)."""
+    if os.path.exists(DATA):
+        carp = os.path.join(CARPETA, "respaldos")
+        os.makedirs(carp, exist_ok=True)
+        shutil.copy(DATA, os.path.join(carp, f"tareas_{dt.datetime.now():%Y%m%d_%H%M%S}.csv"))
+        for f in sorted(os.listdir(carp))[:-30]:
+            os.remove(os.path.join(carp, f))
+
+
+def leer_vistas():
+    try:
+        return json.load(open(VISTAS, encoding="utf-8"))
+    except Exception:
+        return {"vistas": {}, "predeterminada": ""}
+
+
+def escribir_vistas(v):
+    json.dump(v, open(VISTAS, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+
+
+VIEW_KEYS = ["f_anio", "f_trim", "f_mun", "gm", "gp", "gs", "gq"]
+
+
+def abrir_vista(nombre):
+    st.session_state.update(leer_vistas()["vistas"].get(nombre, {}))
+
+
+def borrar_vista(nombre):
+    v = leer_vistas()
+    v["vistas"].pop(nombre, None)
+    if v.get("predeterminada") == nombre:
+        v["predeterminada"] = ""
+    escribir_vistas(v)
+
+
+def _san(k, ops, multi=False):
+    """Evita errores si una vista guardada trae valores que ya no existen."""
+    if k in st.session_state:
+        if multi:
+            st.session_state[k] = [x for x in st.session_state[k] if x in ops]
+        elif st.session_state[k] not in ops:
+            del st.session_state[k]
 COLS = ["MUNICIPIO", "PROYECTO", "SECCION", "NOMBRE", "FECHA DE INICIO", "FECHA LIMITE", "ESTADO",
         "PERSONA ASIGNADA", "ENTREGADO A", "ULTIMO COMENTARIO", "LISTAS", "ID-INGSS", "RUTA", "ID TAREA", "CLAVE", "PREDECESORAS"]
 FECHAS = ["FECHA DE INICIO", "FECHA LIMITE"]
@@ -154,6 +226,7 @@ def cargar():
 
 
 def guardar(df):
+    respaldo()
     df = asegurar_claves(df)
     df["_o"] = df["SECCION"].map({s: i for i, s in enumerate(SECCIONES)}).fillna(99)
     df = df.sort_values(["MUNICIPIO", "PROYECTO", "_o"], kind="stable").drop(columns="_o")
@@ -286,11 +359,37 @@ for _m in st.session_state.pop("avisos", []):
 
 # ---------- sidebar: periodo ----------
 st.sidebar.title("🏗️ Control de Proyectos")
+if "vista_ini" not in st.session_state:  # abre la vista predeterminada, si existe
+    st.session_state.vista_ini = True
+    _vp = leer_vistas()
+    st.session_state.update(_vp["vistas"].get(_vp.get("predeterminada", ""), {}))
 anios = sorted({d.year for d in df["FECHA LIMITE"].dropna()} | {dt.date.today().year})
-anio = st.sidebar.selectbox("Año", ["Todos"] + anios, index=anios.index(dt.date.today().year) + 1)
-trim = st.sidebar.selectbox("Trimestre", ["Todos", 1, 2, 3, 4])
 muns = sorted(m for m in df["MUNICIPIO"].unique() if m)
-f_mun = st.sidebar.multiselect("Municipio", muns)
+_san("f_anio", ["Todos"] + anios); _san("f_trim", ["Todos", 1, 2, 3, 4]); _san("f_mun", muns, True)
+st.session_state.setdefault("f_anio", dt.date.today().year)
+anio = st.sidebar.selectbox("Año", ["Todos"] + anios, key="f_anio")
+trim = st.sidebar.selectbox("Trimestre", ["Todos", 1, 2, 3, 4], key="f_trim")
+f_mun = st.sidebar.multiselect("Municipio", muns, key="f_mun")
+with st.sidebar.expander("💾 Mi vista"):
+    st.caption("Guarda tus filtros (año, trimestre, municipio y filtros del Gantt).")
+    nv = st.text_input("Nombre de la vista", key="nv")
+    pred = st.checkbox("Abrir siempre con esta vista", key="vp")
+    if st.button("Guardar vista") and nv.strip():
+        _v = leer_vistas()
+        _v["vistas"][nv.strip()] = {k: st.session_state[k] for k in VIEW_KEYS if k in st.session_state}
+        if pred:
+            _v["predeterminada"] = nv.strip()
+        escribir_vistas(_v)
+        st.toast("Vista guardada")
+        st.rerun()
+    _vs = leer_vistas()
+    if _vs["vistas"]:
+        sel = st.selectbox("Vistas guardadas", list(_vs["vistas"]), key="vsel")
+        c1, c2 = st.columns(2)
+        c1.button("Abrir", on_click=abrir_vista, args=(sel,))
+        c2.button("Borrar", on_click=borrar_vista, args=(sel,))
+        if _vs.get("predeterminada"):
+            st.caption(f"Predeterminada: {_vs['predeterminada']}")
 
 
 def filtrar(d):
@@ -404,12 +503,16 @@ with tg:
         st.info("Sin datos todavía.")
     else:
         c = st.columns(4)
+        _san("gm", ["Todos"] + muns)
         gm = c[0].selectbox("Municipio", ["Todos"] + muns, key="gm")
         dg = dfv if gm == "Todos" else dfv[dfv["MUNICIPIO"] == gm]
-        gp = c[1].selectbox("Proyecto", ["Todos"] + sorted(dg["PROYECTO"].unique()), key="gp")
+        _o_p = ["Todos"] + sorted(dg["PROYECTO"].unique()); _san("gp", _o_p)
+        gp = c[1].selectbox("Proyecto", _o_p, key="gp")
         dg = dg if gp == "Todos" else dg[dg["PROYECTO"] == gp]
-        gs = c[2].multiselect("Sección", [x for x in SECCIONES if x in set(dg["SECCION"])], key="gs")
-        gq = c[3].multiselect("Persona", sorted(x for x in dg["PERSONA ASIGNADA"].unique() if x), key="gq")
+        _o_s = [x for x in SECCIONES if x in set(dg["SECCION"])]; _san("gs", _o_s, True)
+        gs = c[2].multiselect("Sección", _o_s, key="gs")
+        _o_q = sorted(x for x in dg["PERSONA ASIGNADA"].unique() if x); _san("gq", _o_q, True)
+        gq = c[3].multiselect("Persona", _o_q, key="gq")
         if gs: dg = dg[dg["SECCION"].isin(gs)]
         if gq: dg = dg[dg["PERSONA ASIGNADA"].isin(gq)]
         gbase = dg.copy()
@@ -418,18 +521,26 @@ with tg:
         ok = dg.dropna(subset=["INI", "FIN"])
         ok = ok[ok["FIN"] >= ok["INI"]].copy()
         st.caption(f"{len(ok)} actividades con ambas fechas · {len(dg) - len(ok)} sin fechas completas "
-                   "(prográmalas abajo en «Programar fechas»). 🔒 = bloqueada por una predecesora.")
+                   f"(prográmalas abajo). 🔒 = bloqueada por una predecesora. Hoy: semana {dt.date.today().isocalendar()[1]}.")
         if not ok.empty:
             ok["_o"] = ok["SECCION"].map({s: i for i, s in enumerate(SECCIONES)}).fillna(99)
             ok = ok.sort_values(["PROYECTO", "_o", "INI"])
             ok["TAREA"] = (ok["BLOQUEADA POR"].map(lambda x: "🔒 " if x else "") + ok["NOMBRE"]
                            + "  [" + ok["PROYECTO"] + "]")
             ok["TAREA"] += ok.groupby("TAREA").cumcount().map(lambda n: "" if n == 0 else f" ({n + 1})")
+            ok["SEM. INICIO"] = ok["INI"].dt.isocalendar().week.astype(int)
+            ok["SEM. FIN"] = ok["FIN"].dt.isocalendar().week.astype(int)
             fig = px.timeline(ok, x_start="INI", x_end="FIN", y="TAREA", color="ESTADO",
                               color_discrete_map=COLOR, labels=LAB,
-                              hover_data=["SECCION", "PERSONA ASIGNADA", "ENTREGADO A", "BLOQUEADA POR"])
+                              hover_data=["SEM. INICIO", "SEM. FIN", "SECCION", "PERSONA ASIGNADA", "ENTREGADO A", "BLOQUEADA POR"])
             fig.update_yaxes(autorange="reversed", title=None, categoryorder="array",
                              categoryarray=list(ok["TAREA"]))
+            mn, mx = ok["INI"].min(), ok["FIN"].max()
+            lunes = pd.date_range(mn - pd.Timedelta(days=mn.weekday()), mx + pd.Timedelta(days=7), freq="7D")
+            lunes = lunes[::(1 if len(lunes) <= 30 else 2 if len(lunes) <= 60 else 4)]
+            fig.update_xaxes(side="top", tickmode="array", tickvals=[x.strftime("%Y-%m-%d") for x in lunes],
+                             ticktext=[f"S{x.isocalendar()[1]}<br>{x:%d/%m}" for x in lunes],
+                             showgrid=True, gridcolor="rgba(128,128,128,.25)")
             hoy_s = dt.date.today().isoformat()
             fig.add_shape(type="line", x0=hoy_s, x1=hoy_s, y0=0, y1=1, yref="paper",
                           line=dict(color="red", dash="dash", width=2))
@@ -444,7 +555,7 @@ with tg:
                                       line=dict(color="#e53935" if choque else "#607d8b", width=1.4))
             fig.update_layout(height=max(400, 26 * len(ok) + 120), margin=dict(l=10, r=10, t=30, b=10))
             st.plotly_chart(fig, width="stretch")
-            st.caption("Línea roja punteada = hoy · líneas grises = dependencias · líneas rojas = dependencia con choque de fechas.")
+            st.caption("Arriba: número de semana (S) y fecha del lunes · línea roja punteada = hoy · líneas grises = dependencias · líneas rojas = dependencia con choque de fechas.")
         # --- choques de fechas con predecesoras
         _, n_ch = reprograma(df, solo=set(gbase.index))
         if n_ch:
@@ -465,6 +576,7 @@ with tg:
                 c = st.columns(4)
                 qi = c[0].date_input("Inicio", value=ini0 if pd.notna(ini0) else dt.date.today(), key=f"qi_{tk}_{V}")
                 qd = c[1].number_input("Duración (días)", 1, 2000, int(dur0), key=f"qd_{tk}_{V}")
+                c[1].caption(f"Semana {qi.isocalendar()[1]} → semana {(qi + dt.timedelta(days=int(qd) - 1)).isocalendar()[1]}")
                 qm = c[2].checkbox("Mover sucesoras si chocan", True, key="qm")
                 if c[3].button("📌 Programar", type="primary"):
                     nuevo = df.copy()
@@ -624,13 +736,54 @@ with t5:
         st.rerun()
     st.subheader("🗑️ Eliminar proyecto")
     if muns:
-        c = st.columns(3)
+        c = st.columns(2)
         dm_ = c[0].selectbox("Municipio", muns, key="dm")
         dp_ = c[1].selectbox("Proyecto", sorted(df[df["MUNICIPIO"] == dm_]["PROYECTO"].unique()), key="dp")
-        if c[2].button("Eliminar") and st.checkbox("Confirmo eliminar", key="cf"):
-            guardar(df[~((df["MUNICIPIO"] == dm_) & (df["PROYECTO"] == dp_))]); st.rerun()
+        sel_ = (df["MUNICIPIO"] == dm_) & (df["PROYECTO"] == dp_)
+        ok_ = st.checkbox(f"Confirmo que quiero eliminar «{dp_}» ({dm_}) con sus {int(sel_.sum())} actividades",
+                          key=f"cf_{dm_}_{dp_}")
+        if st.button("🗑️ Eliminar proyecto", disabled=not ok_, type="primary"):
+            guardar(df[~sel_])
+            st.session_state.avisos = [f"🗑️ Proyecto «{dp_}» eliminado. Puedes recuperarlo en «Respaldos automáticos»."]
+            st.rerun()
+    else:
+        st.caption("No hay proyectos.")
     st.subheader("💽 Respaldo")
     st.download_button("⬇️ Descargar respaldo (CSV)", df.to_csv(index=False).encode("utf-8-sig"), "tareas.csv")
     up = st.file_uploader("Restaurar respaldo CSV", type="csv")
     if up and st.button("Restaurar"):
         open(DATA, "wb").write(up.read()); st.rerun()
+    st.subheader("📁 Carpeta de datos en tu disco")
+    st.write(f"Los datos se guardan en: `{CARPETA}`")
+    if os.environ.get("CONTROL_DATA_DIR"):
+        st.info("La variable de entorno CONTROL_DATA_DIR está definida y tiene prioridad sobre este ajuste.")
+    nueva = st.text_input("Cambiar carpeta (ej. D:\\Proyectos\\Datos)", CARPETA, key=f"carp_{CARPETA}")
+    copiar = st.checkbox("Copiar los datos actuales a la nueva carpeta", True)
+    if st.button("Usar esta carpeta") and nueva.strip() and nueva.strip() != CARPETA:
+        err = ""
+        try:
+            os.makedirs(nueva.strip(), exist_ok=True)
+            if copiar:
+                for f in ("tareas.csv", "config.json", "vistas.json"):
+                    o, n_ = os.path.join(CARPETA, f), os.path.join(nueva.strip(), f)
+                    if os.path.exists(o) and not os.path.exists(n_):
+                        shutil.copy(o, n_)
+            json.dump({"carpeta": nueva.strip()}, open(AJUSTES, "w", encoding="utf-8"))
+        except Exception as e:
+            err = str(e)
+        if err:
+            st.error(f"No se pudo usar esa carpeta: {err}")
+        else:
+            st.rerun()
+    st.subheader("🕘 Respaldos automáticos")
+    _carp = os.path.join(CARPETA, "respaldos")
+    _bk = sorted(os.listdir(_carp), reverse=True) if os.path.isdir(_carp) else []
+    if _bk:
+        st.caption("Se crea uno antes de cada guardado (se conservan los últimos 30).")
+        _sel = st.selectbox("Respaldo", _bk, key="bk")
+        if st.button("Restaurar este respaldo"):
+            respaldo()
+            shutil.copy(os.path.join(_carp, _sel), DATA)
+            st.rerun()
+    else:
+        st.caption("Aún no hay respaldos.")
