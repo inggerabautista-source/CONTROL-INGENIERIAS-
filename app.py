@@ -1,4 +1,4 @@
-import json, os, shutil, uuid, datetime as dt
+import filecmp, json, os, re, shutil, uuid, datetime as dt
 from collections import Counter
 import pandas as pd, streamlit as st, plotly.express as px
 
@@ -36,13 +36,33 @@ for _f in ("tareas.csv", "config.json"):  # migra datos de versiones anteriores 
         shutil.copy(os.path.join(BASE, _f), os.path.join(CARPETA, _f))
 
 
+def _escribir_csv(d):
+    """Escribe a un archivo temporal y lo renombra: nunca deja tareas.csv a medias."""
+    tmp = DATA + ".tmp"
+    d.to_csv(tmp, index=False)
+    os.replace(tmp, DATA)
+
+
 def respaldo():
-    """Copia automática de tareas.csv antes de cada guardado (conserva los últimos 30)."""
-    if os.path.exists(DATA):
-        carp = os.path.join(CARPETA, "respaldos")
-        os.makedirs(carp, exist_ok=True)
-        shutil.copy(DATA, os.path.join(carp, f"tareas_{dt.datetime.now():%Y%m%d_%H%M%S}.csv"))
-        for f in sorted(os.listdir(carp))[:-30]:
+    """Copia antes de guardar (omite si no cambió). Conserva los 20 más recientes + el último de cada día (60 días)."""
+    if not os.path.exists(DATA):
+        return
+    carp = os.path.join(CARPETA, "respaldos")
+    os.makedirs(carp, exist_ok=True)
+    previos = sorted(f for f in os.listdir(carp) if f.startswith("tareas_") and f.endswith(".csv"))
+    if previos and filecmp.cmp(DATA, os.path.join(carp, previos[-1]), shallow=False):
+        return
+    shutil.copy(DATA, os.path.join(carp, f"tareas_{dt.datetime.now():%Y%m%d_%H%M%S}.csv"))
+    archivos = sorted((f for f in os.listdir(carp) if f.startswith("tareas_") and f.endswith(".csv")), reverse=True)
+    conservar, dias = set(archivos[:20]), set()
+    limite = (dt.datetime.now() - dt.timedelta(days=60)).strftime("%Y%m%d")
+    for f in archivos:  # de más nuevo a más viejo: el primero de cada día es el último de ese día
+        dia = f[7:15]
+        if dia >= limite and dia not in dias:
+            conservar.add(f)
+            dias.add(dia)
+    for f in archivos:
+        if f not in conservar:
             os.remove(os.path.join(carp, f))
 
 
@@ -57,7 +77,7 @@ def escribir_vistas(v):
     json.dump(v, open(VISTAS, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
 
 
-VIEW_KEYS = ["f_anio", "f_trim", "f_mun", "f_sec", "gm", "gp", "gs", "gq"]
+VIEW_KEYS = ["f_anio", "f_trim", "f_mun", "f_sec", "cm", "cp", "gm", "gp", "gs", "gq"]
 
 
 def abrir_vista(nombre):
@@ -266,17 +286,29 @@ def cargar():
     df["SECCION"] = df["SECCION"].map(lambda x: SEC_CANON.get(norm(x), x))
     if len(df) and (df["CLAVE"].isin(["", "nan"])).any():
         df = asegurar_claves(df)
-        df[COLS].to_csv(DATA, index=False)
+        _escribir_csv(df[COLS])
     return df[COLS].reset_index(drop=True)
 
 
 def guardar(df):
-    respaldo()
     df = asegurar_claves(df)
     df["_o"] = df["SECCION"].map({s: i for i, s in enumerate(SECCIONES)}).fillna(99)
     df = df.sort_values(["MUNICIPIO", "PROYECTO", "_o"], kind="stable").drop(columns="_o")
-    ordenar_jerarquia(df).reset_index(drop=True).to_csv(DATA, index=False)
+    salida = ordenar_jerarquia(df).reset_index(drop=True)
+    try:
+        respaldo()
+        _escribir_csv(salida)
+    except OSError as e:  # p. ej. tareas.csv abierto en Excel, disco lleno o sin permisos
+        pend = os.path.join(CARPETA, f"tareas_PENDIENTE_{dt.datetime.now():%Y%m%d_%H%M%S}.csv")
+        try:
+            salida.to_csv(pend, index=False)
+            extra = f"Tus cambios se guardaron aparte en `{pend}`."
+        except OSError:
+            extra = "Tampoco se pudo crear una copia de emergencia."
+        st.error(f"⚠️ No se pudo guardar en `{DATA}`: {e}. Cierra el archivo si lo tienes abierto en Excel y vuelve a intentar. {extra}")
+        st.stop()
     st.session_state.v = st.session_state.get("v", 0) + 1
+    st.session_state.ultimo_guardado = dt.datetime.now().strftime("%H:%M:%S")
 
 
 def estados():
@@ -309,6 +341,9 @@ def guardar_colores(colores):
     with open(temporal, "w", encoding="utf-8") as f:
         json.dump(colores, f, ensure_ascii=False, indent=2)
     os.replace(temporal, COLORES_ARCHIVO)
+
+COLOR = {"PARTIDA": "#37474f", **leer_colores()}  # los gráficos usan tu paleta
+
 
 def color_texto(hex_color):
     rgb = [int(hex_color[i:i+2], 16) for i in (1, 3, 5)]
@@ -631,14 +666,118 @@ def detalle(clave):
                 _volver(clave)
 
 
+VERS = os.path.join(CARPETA, "versiones")
+
+
+def _seguro(t):
+    return re.sub(r"[^A-Za-z0-9áéíóúñÁÉÍÓÚÑ \-]", "-", str(t)).strip()
+
+
+def cambios_pendientes(keys, req=()):
+    """True si alguna tabla editable tiene cambios aún no guardados (se usa para el autoguardado)."""
+    for k in keys:
+        d = st.session_state.get(k)
+        if not isinstance(d, dict):
+            continue
+        if d.get("edited_rows") or d.get("deleted_rows"):
+            return True
+        for r in d.get("added_rows", []):
+            if str(r.get("NOMBRE", "")).strip() and all(str(r.get(c, "")).strip() for c in req):
+                return True
+    return False
+
+
+def _grupos_de(sel):
+    llaves, out = set(zip(sel["MUNICIPIO"], sel["PROYECTO"])), {}
+    for k, v in leer_grupos().items():
+        try:
+            m, p, _s = json.loads(k)
+        except Exception:
+            continue
+        if (m, p) in llaves:
+            out[k] = v
+    return out
+
+
+def paquete(sel):
+    """Archivo de programación (.json): tareas, grupos, dependencias, subtareas y notas."""
+    t = sel[COLS].copy()
+    for c in FECHAS:
+        t[c] = t[c].map(lambda x: x.isoformat() if pd.notna(x) else "")
+    nts = leer_notas()
+    return json.dumps({"formato": "control-proyectos", "version": 2,
+                       "creado": dt.datetime.now().isoformat(timespec="seconds"),
+                       "estados": estados(), "tareas": t.fillna("").astype(str).to_dict("records"),
+                       "grupos": _grupos_de(sel), "notas": {k: nts[k] for k in t["CLAVE"] if k in nts}},
+                      ensure_ascii=False, indent=1).encode("utf-8")
+
+
+def leer_paquete(b):
+    pk = json.loads(b.decode("utf-8"))
+    if pk.get("formato") != "control-proyectos":
+        raise ValueError("El archivo no es una programación de esta app.")
+    t = pd.DataFrame(pk["tareas"])
+    for c in COLS:
+        if c not in t:
+            t[c] = ""
+    t = t[COLS].fillna("").astype(str)
+    t["PRIORIDAD"] = t["PRIORIDAD"].replace("", "NORMAL")
+    for c in FECHAS:
+        t[c] = pd.to_datetime(t[c].replace("", None), errors="coerce").dt.date
+    return pk, t
+
+
+def aplicar_paquete(pk, t, modo="Combinar", copia=False, sufijo=" (copia)"):
+    t, notas_pk, gr = t.copy(), pk.get("notas", {}), pk.get("grupos", {})
+    if copia:
+        mapa = {k: uuid.uuid4().hex[:8] for k in t["CLAVE"]}
+        t["CLAVE"] = t["CLAVE"].map(mapa)
+        for c in ("PREDECESORAS", "TAREA PADRE"):
+            t[c] = t[c].map(lambda s: ";".join(mapa[x] for x in str(s).split(";") if x in mapa))
+        t["PROYECTO"] = t["PROYECTO"] + sufijo
+        notas_pk = {mapa[k]: v for k, v in notas_pk.items() if k in mapa}
+        gr = {json.dumps([m, p + sufijo, s], ensure_ascii=False): v for k, v in gr.items() for m, p, s in [json.loads(k)]}
+    base = cargar()
+    llaves = set(zip(t["MUNICIPIO"], t["PROYECTO"]))
+    if modo == "Reemplazar todo":
+        nuevo, reg = t, {}
+    else:
+        keep = pd.Series([(m, p) not in llaves for m, p in zip(base["MUNICIPIO"], base["PROYECTO"])], index=base.index)
+        nuevo = pd.concat([base[keep], t], ignore_index=True)
+        reg = {k: v for k, v in leer_grupos().items() if (lambda x: (x[0], x[1]) not in llaves)(json.loads(k))}
+    guardar(nuevo)
+    reg.update(gr)
+    escribir_grupos(reg)
+    n = leer_notas()
+    n.update(notas_pk)
+    escribir_notas(n)
+
+
+def lista_versiones():
+    if not os.path.isdir(VERS):
+        return []
+    out = []
+    for f in sorted(os.listdir(VERS), reverse=True):
+        p = f[:-5].split("__")
+        if f.endswith(".json") and len(p) == 4:
+            out.append({"archivo": f, "municipio": p[0], "proyecto": p[1], "nombre": p[2],
+                        "fecha": dt.datetime.strptime(p[3], "%Y%m%d_%H%M%S")})
+    return out
+
+
 df, EST = cargar(), estados()
 dfv = vista(df)
 V = st.session_state.get("v", 0)
 for _m in st.session_state.pop("avisos", []):
-    st.warning(_m)
+    (st.success if _m.startswith("✅") else st.warning)(_m)
 
 # ---------- sidebar: periodo ----------
 st.sidebar.title("🏗️ Control de Proyectos")
+st.sidebar.toggle("💾 Autoguardar cambios de las tablas", value=True, key="autoguardar",
+                  help="Guarda solo al editar una celda, agregar una fila con nombre o borrar una fila. También puedes usar los botones Guardar.")
+st.sidebar.caption(f"📁 Datos en: `{CARPETA}`")
+if os.path.exists(DATA):
+    st.sidebar.caption(f"Último guardado: {dt.datetime.fromtimestamp(os.path.getmtime(DATA)):%d/%m/%Y %H:%M:%S} · {len(df)} actividades")
 with st.sidebar.expander("🎨 Colores de estados", expanded=False):
     st.caption("Elige el color de cada estado. Se guardará y aparecerá al volver a abrir la aplicación.")
     colores_actuales = leer_colores()
@@ -651,16 +790,18 @@ with st.sidebar.expander("🎨 Colores de estados", expanded=False):
         guardar_paleta = st.form_submit_button("💾 Guardar colores", type="primary")
     if guardar_paleta:
         guardar_colores(nuevos_colores)
-        st.success("Colores guardados para próximas sesiones.")
+        st.toast("Colores guardados para próximas sesiones")
         st.rerun()
     if st.button("Restablecer colores originales", key="restablecer_colores"):
         guardar_colores(COLORES_PREDETERMINADOS)
+        for _e in EST:  # sin esto los selectores conservan el color anterior
+            st.session_state.pop(f"color_estado_{_e}", None)
         st.rerun()
 
 if "vista_ini" not in st.session_state:  # abre la vista predeterminada, si existe
     st.session_state.vista_ini = True
     _vp = leer_vistas()
-    st.session_state.update(_vp["vistas"].get(_vp.get("predeterminada", ""), {}))
+    st.session_state.update(_vp["vistas"].get(_vp.get("predeterminada", "")) or _vp.get("ultima") or {})
 anios = sorted({d.year for d in df["FECHA LIMITE"].dropna()} | {dt.date.today().year})
 muns = sorted(m for m in df["MUNICIPIO"].unique() if m)
 _san("f_anio", ["Todos"] + anios); _san("f_trim", ["Todos", 1, 2, 3, 4]); _san("f_mun", muns, True)
@@ -707,8 +848,8 @@ def filtrar(d):
     return d[m]
 
 
-t1, t2, t3, tg, td, t4, tgr, t5 = st.tabs(["📊 Indicadores", "🗂️ Carátula por municipio", "📝 Actividades",
-                                  "📈 Diagrama de Gantt", "🔗 Dependencias", "📅 Resumen trimestral / semanal", "🗃️ Grupos y partidas", "⚙️ Configuración"])
+t1, t2, t3, tg, td, t4, tgr, tp, t5 = st.tabs(["📊 Indicadores", "🗂️ Carátula por municipio", "📝 Actividades",
+                                  "📈 Diagrama de Gantt", "🔗 Dependencias", "📅 Resumen trimestral / semanal", "🗃️ Grupos y partidas", "📁 Programación", "⚙️ Configuración"])
 
 # ---------- 1. INDICADORES ----------
 with t1:
@@ -770,6 +911,7 @@ with t2:
     if not muns:
         st.info("Sin proyectos todavía.")
     else:
+        _san("cm", muns)
         mun = st.selectbox("Municipio", muns, key="cm")
         dm = df[df["MUNICIPIO"] == mun]
         proys = sorted(dm["PROYECTO"].unique())
@@ -779,26 +921,35 @@ with t2:
             with cols[i % len(cols)]:
                 st.markdown(f"**{p}**")
                 st.progress(avance(dp) / 100, text=f"{avance(dp)}% · {len(vencidas(dp))} vencidas")
+        _san("cp", proys)
         proy = st.selectbox("Abrir proyecto", proys, key="cp")
         dp = dfv[(dfv["MUNICIPIO"] == mun) & (dfv["PROYECTO"] == proy)]
         modo_c = st.radio("Modo", ["✏️ Editar", "🔎 Ver detalle (clic en una fila)"], horizontal=True, key="mc")
         editando = modo_c.startswith("✏️")
         abrir_c = st.checkbox("Abrir todas las partidas", False, key="cab")
-        editados = []
+        editados, claves_ed = [], []
         for s in SECCIONES + [x for x in dp["SECCION"].unique() if x not in SECCIONES]:
             sub = dp[dp["SECCION"] == s]
             if sub.empty:
                 continue
             with st.expander(f"{s} — {avance(sub)}%  ({len(sub)} act.)", expanded=abrir_c):
                 if editando:
-                    editados.append(st.data_editor(sub, key=f"e_{mun}_{proy}_{s}_{V}", num_rows="dynamic",
-                                                   column_order=VIS, column_config=col_cfg(EST), disabled=CALC,
-                                                   width="stretch"))
+                    claves_ed.append(f"e_{mun}_{proy}_{s}_{V}")
+                    editados.append((s, st.data_editor(sub, key=claves_ed[-1], num_rows="dynamic",
+                                                       column_order=VIS, column_config=col_cfg(EST), disabled=CALC,
+                                                       width="stretch")))
                 else:
                     lista_seleccionable(sub, f"cs_{mun}_{proy}_{s}", VIS)
-        if editando and st.button("💾 Guardar proyecto", type="primary"):
+        _auto = editando and st.session_state.get("autoguardar", True) and cambios_pendientes(claves_ed)
+        if editando and (st.button("💾 Guardar proyecto", type="primary") or _auto):
             if editados:
-                ed = pd.concat(editados).drop(columns=CALC, errors="ignore")
+                partes = []
+                for s_, e_ in editados:
+                    e_ = e_.drop(columns=CALC, errors="ignore").copy()
+                    e_["SECCION"] = e_["SECCION"].replace("", pd.NA).fillna(s_)
+                    partes.append(e_)
+                ed = pd.concat(partes)
+                ed = ed[ed["NOMBRE"].fillna("").astype(str).str.strip() != ""]
                 ed["MUNICIPIO"], ed["PROYECTO"] = mun, proy
                 resto = df.drop(dp.index)
                 guardar_validado(df, pd.concat([resto, ed], ignore_index=True))
@@ -833,18 +984,20 @@ with t3:
     if agrupar:
         st.caption(f"{len(sub)} actividades agrupadas por partida"
                    + (" · edita en cada partida y pulsa Guardar (filas nuevas con ➕: indica municipio y proyecto)" if editando_a else ""))
-        editados_a = []
+        editados_a, claves_a = [], []
         for s_ in secs_all + ([""] if (sub["SECCION"] == "").any() else []):
             g_ = sub[sub["SECCION"] == s_]
             if g_.empty:
                 continue
             with st.expander(f"{s_ or '(Sin partida)'} — {avance(g_)}%  ({len(g_)} act.)", expanded=abrir_a):
                 if editando_a:
+                    claves_a.append(f"all_{s_}_{V}")
                     editados_a.append((s_, st.data_editor(g_, key=f"all_{s_}_{V}", num_rows="dynamic", disabled=CALC,
                                                           column_config=col_cfg(EST), column_order=cols_a, width="stretch")))
                 else:
                     lista_seleccionable(g_, f"act_{s_}", cols_a)
-        if editando_a and st.button("💾 Guardar cambios", type="primary", key="sv_all"):
+        _auto_a = editando_a and st.session_state.get("autoguardar", True) and cambios_pendientes(claves_a, ("MUNICIPIO", "PROYECTO"))
+        if editando_a and (st.button("💾 Guardar cambios", type="primary", key="sv_all") or _auto_a):
             partes = []
             for s_, e_ in editados_a:
                 e_ = e_.drop(columns=CALC, errors="ignore").copy()
@@ -855,7 +1008,8 @@ with t3:
     elif editando_a:
         ed = st.data_editor(sub, key=f"all_{V}", num_rows="dynamic", column_config=col_cfg(EST), disabled=CALC,
                             column_order=cols_a, width="stretch", height=520)
-        if st.button("💾 Guardar cambios", type="primary", key="sv_all2"):
+        _auto_u = st.session_state.get("autoguardar", True) and cambios_pendientes([f"all_{V}"], ("MUNICIPIO", "PROYECTO"))
+        if st.button("💾 Guardar cambios", type="primary", key="sv_all2") or _auto_u:
             guardar_validado(df, pd.concat([df.drop(sub.index), ed.drop(columns=CALC, errors="ignore")], ignore_index=True))
             st.rerun()
     else:
@@ -1190,6 +1344,73 @@ with tgr:
                             st.dataframe(tabla_estados(vista(dg)), column_order=["NOMBRE", "SUBTAREA DE", "PRIORIDAD", "ESTADO", "FECHA LIMITE", "PERSONA ASIGNADA"],
                                          hide_index=True, width="stretch")
 
+# ---------- PROGRAMACIÓN (guardar / compartir / abrir) ----------
+with tp:
+    st.info(f"💾 Lo que editas se guarda en `{CARPETA}`. Al volver otro día abre la app y continúa donde te quedaste "
+            "(también se recuerdan tus filtros). Aquí puedes guardar versiones con nombre, compartir un archivo o abrir uno recibido.")
+    if os.path.exists(DATA):
+        st.caption(f"Última modificación de los datos: {dt.datetime.fromtimestamp(os.path.getmtime(DATA)):%d/%m/%Y %H:%M:%S} · "
+                   f"{len(df)} actividades · {df[['MUNICIPIO', 'PROYECTO']].drop_duplicates().shape[0]} proyecto(s)")
+    st.subheader("⬇️ Guardar / compartir una programación")
+    st.caption("El archivo .json incluye tareas, fechas, estados, prioridades, grupos, dependencias, subtareas y notas.")
+    opc = sorted({f"{m} · {p}" for m, p in zip(df["MUNICIPIO"], df["PROYECTO"])})
+    ps = st.multiselect("Proyectos a incluir (vacío = todos)", opc, key="pk_sel")
+    sel_ = df[[f"{m} · {p}" in ps for m, p in zip(df["MUNICIPIO"], df["PROYECTO"])]] if ps else df
+    if sel_.empty:
+        st.caption("Aún no hay datos para guardar.")
+    else:
+        nom_ = (_seguro(ps[0]) if len(ps) == 1 else "programacion") + f"_{dt.date.today():%Y%m%d}"
+        c = st.columns(2)
+        c[0].download_button("⬇️ Descargar programación (.json)", paquete(sel_), f"{nom_}.json", "application/json")
+        c[1].download_button("⬇️ Descargar Excel (formato plantilla)", excel_proyecto(sel_), f"{nom_}.xlsx")
+    st.subheader("📂 Abrir una programación guardada o recibida")
+    up = st.file_uploader("Archivo de programación (.json)", type="json", key="pk_up")
+    if up is not None:
+        try:
+            pk, t_ = leer_paquete(up.getvalue())
+        except Exception as e:
+            pk, t_ = None, None
+            st.error(f"No se pudo leer el archivo: {e}")
+        if pk is not None:
+            prs = sorted(set(t_["MUNICIPIO"] + " · " + t_["PROYECTO"]))
+            st.success(f"Contiene {len(prs)} proyecto(s): {', '.join(prs)} · {len(t_)} tareas · creado {pk.get('creado', '?')}")
+            m_ = st.radio("¿Cómo abrirla?", ["Reemplazar los proyectos del archivo (conserva los demás)",
+                                              "Agregar como copia (no toca lo que ya tienes)", "Reemplazar todo"], key="pk_modo")
+            suf = st.text_input("Sufijo para la copia", " (copia)") if m_.startswith("Agregar") else ""
+            if st.button("📂 Abrir programación", type="primary"):
+                aplicar_paquete(pk, t_, "Reemplazar todo" if m_ == "Reemplazar todo" else "Combinar", m_.startswith("Agregar"), suf)
+                st.session_state.avisos = [f"✅ Programación abierta: {len(t_)} tareas. (Se creó un respaldo antes de cambiar.)"]
+                st.rerun()
+    st.subheader("🕘 Versiones de un proyecto")
+    st.caption("Guarda una foto con nombre (por ejemplo «Línea base» o «Revisión semana 40») y vuelve a ella cuando quieras.")
+    if muns:
+        c = st.columns(3)
+        vm = c[0].selectbox("Municipio", muns, key="vm")
+        vp_ = c[1].selectbox("Proyecto", sorted(df[df["MUNICIPIO"] == vm]["PROYECTO"].unique()), key="vpr")
+        vn = c[2].text_input("Nombre de la versión", key="vn")
+        if st.button("💾 Guardar versión") and vn.strip():
+            os.makedirs(VERS, exist_ok=True)
+            fn = f"{_seguro(vm)}__{_seguro(vp_)}__{_seguro(vn)}__{dt.datetime.now():%Y%m%d_%H%M%S}.json"
+            open(os.path.join(VERS, fn), "wb").write(paquete(df[(df["MUNICIPIO"] == vm) & (df["PROYECTO"] == vp_)]))
+            st.toast("Versión guardada")
+            st.rerun()
+        vs_ = [v for v in lista_versiones() if v["municipio"] == _seguro(vm) and v["proyecto"] == _seguro(vp_)]
+        if vs_:
+            vsel = st.selectbox("Versiones guardadas", vs_, format_func=lambda v: f"{v['nombre']} · {v['fecha']:%d/%m/%Y %H:%M}", key="vsl")
+            raw_ = open(os.path.join(VERS, vsel["archivo"]), "rb").read()
+            c = st.columns(3)
+            if c[0].button("↩️ Restaurar esta versión"):
+                pk, t_ = leer_paquete(raw_)
+                aplicar_paquete(pk, t_, "Combinar")
+                st.session_state.avisos = [f"✅ Se restauró la versión «{vsel['nombre']}»."]
+                st.rerun()
+            c[1].download_button("⬇️ Descargar versión", raw_, vsel["archivo"], "application/json")
+            if c[2].button("🗑️ Borrar versión"):
+                os.remove(os.path.join(VERS, vsel["archivo"]))
+                st.rerun()
+        else:
+            st.caption("Este proyecto aún no tiene versiones guardadas.")
+
 # ---------- 5. CONFIGURACIÓN ----------
 with t5:
     st.subheader("➕ Nuevo proyecto (carga las 6 secciones automáticamente)")
@@ -1318,3 +1539,10 @@ with t5:
 # ---------- reabrir la ventana de detalle después de guardar ----------
 if "reabrir" in st.session_state:
     abrir_detalle(st.session_state.pop("reabrir"))
+
+# ---------- recordar la última vista para continuar otro día ----------
+_ult = {k: st.session_state[k] for k in VIEW_KEYS if k in st.session_state}
+_vv = leer_vistas()
+if _vv.get("ultima") != _ult:
+    _vv["ultima"] = _ult
+    escribir_vistas(_vv)
