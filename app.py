@@ -80,11 +80,11 @@ def _san(k, ops, multi=False):
         elif st.session_state[k] not in ops:
             del st.session_state[k]
 COLS = ["MUNICIPIO", "PROYECTO", "SECCION", "NOMBRE", "FECHA DE INICIO", "FECHA LIMITE", "ESTADO",
-        "PERSONA ASIGNADA", "ENTREGADO A", "ULTIMO COMENTARIO", "LISTAS", "ID-INGSS", "RUTA", "ID TAREA", "CLAVE", "PREDECESORAS", "TAREA PADRE", "GRUPO"]
+        "PERSONA ASIGNADA", "ENTREGADO A", "ULTIMO COMENTARIO", "LISTAS", "ID-INGSS", "RUTA", "ID TAREA", "CLAVE", "PREDECESORAS", "TAREA PADRE", "GRUPO", "PRIORIDAD"]
 FECHAS = ["FECHA DE INICIO", "FECHA LIMITE"]
 OCULTAS = ["MUNICIPIO", "PROYECTO", "SECCION", "CLAVE", "PREDECESORAS", "TAREA PADRE", "GRUPO"]
 CALC = ["DEPENDE DE", "BLOQUEADA POR", "SUBTAREA DE", "SUBTAREAS"]  # columnas calculadas (solo lectura)
-VIS = ["NOMBRE", "GRUPO", "SUBTAREAS", "FECHA DE INICIO", "FECHA LIMITE", "ESTADO", "BLOQUEADA POR", "PERSONA ASIGNADA", "ENTREGADO A",
+VIS = ["NOMBRE", "PRIORIDAD", "GRUPO", "SUBTAREAS", "FECHA DE INICIO", "FECHA LIMITE", "ESTADO", "BLOQUEADA POR", "PERSONA ASIGNADA", "ENTREGADO A",
        "ULTIMO COMENTARIO", "LISTAS", "ID-INGSS", "DEPENDE DE", "RUTA", "ID TAREA"]
 INICIADOS = ["EN PROCESO", "RE-PROCESO", "COMPLETADO"]  # estados que exigen predecesoras completadas
 ESTADOS0 = ["SIN INICIAR", "DETENIDO", "EN PROCESO", "RE-PROCESO", "COMPLETADO", "NO APLICA"]
@@ -260,6 +260,7 @@ def cargar():
     for c in COLS:
         if c not in df:
             df[c] = ""
+    df["PRIORIDAD"] = df["PRIORIDAD"].replace("", "NORMAL").fillna("NORMAL")
     for c in FECHAS:
         df[c] = pd.to_datetime(df[c], errors="coerce").dt.date
     df["SECCION"] = df["SECCION"].map(lambda x: SEC_CANON.get(norm(x), x))
@@ -313,15 +314,26 @@ def color_texto(hex_color):
     rgb = [int(hex_color[i:i+2], 16) for i in (1, 3, 5)]
     return "#111827" if (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]) > 150 else "#FFFFFF"
 
+PRIORIDADES = ["BAJA", "NORMAL", "ALTA", "URGENTE"]
+COLORES_PRIORIDAD = {"BAJA": "#64748B", "NORMAL": "#2563EB", "ALTA": "#F59E0B", "URGENTE": "#DC2626"}
+
 def tabla_estados(d):
     """Resalta solamente la celda ESTADO en tablas de consulta."""
-    if "ESTADO" not in d.columns:
+    if "ESTADO" not in d.columns and "PRIORIDAD" not in d.columns:
         return d
     colores = leer_colores()
     def estilo(valor):
         c = colores.get(str(valor))
         return f"background-color: {c}; color: {color_texto(c)}; font-weight: bold" if c else ""
-    return d.style.map(estilo, subset=["ESTADO"])
+    styled = d.style
+    if "ESTADO" in d.columns:
+        styled = styled.map(estilo, subset=["ESTADO"])
+    if "PRIORIDAD" in d.columns:
+        def estilo_prioridad(valor):
+            c = COLORES_PRIORIDAD.get(str(valor), COLORES_PRIORIDAD["NORMAL"])
+            return f"background-color: {c}; color: {color_texto(c)}; font-weight: bold"
+        styled = styled.map(estilo_prioridad, subset=["PRIORIDAD"])
+    return styled
 
 def col_cfg(est):
     return {
@@ -334,6 +346,7 @@ def col_cfg(est):
         "BLOQUEADA POR": st.column_config.TextColumn("🔒 BLOQUEADA POR", width="medium"),
         "DEPENDE DE": st.column_config.TextColumn("DEPENDE DE", width="medium"),
         "GRUPO": st.column_config.TextColumn("GRUPO", width="medium"),
+        "PRIORIDAD": st.column_config.SelectboxColumn("PRIORIDAD", options=["NORMAL", "ALTA", "URGENTE", "BAJA"], width="small"),
         "SUBTAREAS": st.column_config.TextColumn("SUBTAREAS", width="small"),
         "SUBTAREA DE": st.column_config.TextColumn("SUBTAREA DE", width="medium"),
     }
@@ -708,6 +721,7 @@ with t1:
         for e in EST)
     st.markdown(_etiquetas, unsafe_allow_html=True)
     st.caption("Personaliza estos colores desde 🎨 Colores de estados en el menú lateral.")
+    st.markdown("**Prioridad de atención:** 🔴 URGENTE · 🟠 ALTA · 🔵 NORMAL · ⚪ BAJA")
     d = filtrar(dfv)
     if d.empty:
         st.info("Aún no hay datos. Crea un proyecto en la pestaña ⚙️ Configuración.")
@@ -797,11 +811,13 @@ with t3:
     fp = b.multiselect("Proyecto", sorted(df["PROYECTO"].unique()), key="ap")
     fe = c_.multiselect("Estado", EST, key="ae")
     fq = d_.multiselect("Persona", sorted(x for x in df["PERSONA ASIGNADA"].unique() if x), key="aq")
+    prioridad_filtro = st.multiselect("Filtrar por prioridad", PRIORIDADES, key="f_prioridad_actividades")
     solo_v = st.checkbox("Solo vencidas")
     sub = dfv
     if fm: sub = sub[sub["MUNICIPIO"].isin(fm)]
     if fp: sub = sub[sub["PROYECTO"].isin(fp)]
     if fe: sub = sub[sub["ESTADO"].isin(fe)]
+    if prioridad_filtro: sub = sub[sub["PRIORIDAD"].isin(prioridad_filtro)]
     if fq: sub = sub[sub["PERSONA ASIGNADA"].isin(fq)]
     if solo_v: sub = vencidas(sub)
     c = st.columns([2, 1, 1])
@@ -1171,7 +1187,7 @@ with tgr:
                         if dg.empty:
                             st.caption("Grupo vacío")
                         else:
-                            st.dataframe(tabla_estados(vista(dg)), column_order=["NOMBRE", "SUBTAREA DE", "ESTADO", "FECHA LIMITE", "PERSONA ASIGNADA"],
+                            st.dataframe(tabla_estados(vista(dg)), column_order=["NOMBRE", "SUBTAREA DE", "PRIORIDAD", "ESTADO", "FECHA LIMITE", "PERSONA ASIGNADA"],
                                          hide_index=True, width="stretch")
 
 # ---------- 5. CONFIGURACIÓN ----------
