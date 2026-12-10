@@ -29,6 +29,7 @@ CARPETA = _carpeta_datos()
 DATA, CFG = os.path.join(CARPETA, "tareas.csv"), os.path.join(CARPETA, "config.json")
 VISTAS = os.path.join(CARPETA, "vistas.json")
 NOTAS = os.path.join(CARPETA, "notas.json")
+GRUPOS_ARCHIVO = os.path.join(CARPETA, "grupos.json")
 for _f in ("tareas.csv", "config.json"):  # migra datos de versiones anteriores (junto a app.py)
     if os.path.exists(os.path.join(BASE, _f)) and not os.path.exists(os.path.join(CARPETA, _f)):
         shutil.copy(os.path.join(BASE, _f), os.path.join(CARPETA, _f))
@@ -78,11 +79,11 @@ def _san(k, ops, multi=False):
         elif st.session_state[k] not in ops:
             del st.session_state[k]
 COLS = ["MUNICIPIO", "PROYECTO", "SECCION", "NOMBRE", "FECHA DE INICIO", "FECHA LIMITE", "ESTADO",
-        "PERSONA ASIGNADA", "ENTREGADO A", "ULTIMO COMENTARIO", "LISTAS", "ID-INGSS", "RUTA", "ID TAREA", "CLAVE", "PREDECESORAS", "TAREA PADRE"]
+        "PERSONA ASIGNADA", "ENTREGADO A", "ULTIMO COMENTARIO", "LISTAS", "ID-INGSS", "RUTA", "ID TAREA", "CLAVE", "PREDECESORAS", "TAREA PADRE", "GRUPO"]
 FECHAS = ["FECHA DE INICIO", "FECHA LIMITE"]
-OCULTAS = ["MUNICIPIO", "PROYECTO", "SECCION", "CLAVE", "PREDECESORAS", "TAREA PADRE"]
+OCULTAS = ["MUNICIPIO", "PROYECTO", "SECCION", "CLAVE", "PREDECESORAS", "TAREA PADRE", "GRUPO"]
 CALC = ["DEPENDE DE", "BLOQUEADA POR", "SUBTAREA DE", "SUBTAREAS"]  # columnas calculadas (solo lectura)
-VIS = ["NOMBRE", "SUBTAREAS", "FECHA DE INICIO", "FECHA LIMITE", "ESTADO", "BLOQUEADA POR", "PERSONA ASIGNADA", "ENTREGADO A",
+VIS = ["NOMBRE", "GRUPO", "SUBTAREAS", "FECHA DE INICIO", "FECHA LIMITE", "ESTADO", "BLOQUEADA POR", "PERSONA ASIGNADA", "ENTREGADO A",
        "ULTIMO COMENTARIO", "LISTAS", "ID-INGSS", "DEPENDE DE", "RUTA", "ID TAREA"]
 INICIADOS = ["EN PROCESO", "RE-PROCESO", "COMPLETADO"]  # estados que exigen predecesoras completadas
 ESTADOS0 = ["SIN INICIAR", "DETENIDO", "EN PROCESO", "RE-PROCESO", "COMPLETADO", "NO APLICA"]
@@ -214,6 +215,45 @@ def excel_proyecto(d):
 
 
 # ---------- datos ----------
+def leer_grupos():
+    try:
+        with open(GRUPOS_ARCHIVO, encoding="utf-8") as f:
+            v = json.load(f)
+        return v if isinstance(v, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+def escribir_grupos(v):
+    temporal = GRUPOS_ARCHIVO + ".tmp"
+    with open(temporal, "w", encoding="utf-8") as f:
+        json.dump(v, f, ensure_ascii=False, indent=2)
+    os.replace(temporal, GRUPOS_ARCHIVO)
+
+def clave_grupos(municipio, proyecto, seccion):
+    return json.dumps([municipio, proyecto, seccion], ensure_ascii=False)
+
+def grupos_partida(registro, municipio, proyecto, seccion):
+    return registro.get(clave_grupos(municipio, proyecto, seccion), [])
+
+def mover_tarea_y_subtareas(base, clave, seccion, grupo):
+    """Conserva IDs, dependencias y notas; mueve descendientes junto con la tarea."""
+    nuevo = base.copy()
+    fila = nuevo[nuevo["CLAVE"] == clave]
+    if fila.empty:
+        raise ValueError("No se encontró la tarea")
+    r = fila.iloc[0]
+    proyecto = (nuevo["MUNICIPIO"] == r["MUNICIPIO"]) & (nuevo["PROYECTO"] == r["PROYECTO"])
+    claves = {clave}
+    for _ in range(len(nuevo) + 1):
+        hijos = set(nuevo.loc[proyecto & nuevo["TAREA PADRE"].isin(claves), "CLAVE"])
+        if hijos.issubset(claves):
+            break
+        claves |= hijos
+    sel = proyecto & nuevo["CLAVE"].isin(claves)
+    nuevo.loc[sel, "SECCION"] = seccion
+    nuevo.loc[sel, "GRUPO"] = grupo
+    return nuevo
+
 def cargar():
     df = pd.read_csv(DATA, dtype=str).fillna("") if os.path.exists(DATA) else pd.DataFrame(columns=COLS)
     for c in COLS:
@@ -253,6 +293,7 @@ def col_cfg(est):
         "RUTA": st.column_config.TextColumn("RUTA (carpeta o link)", width="medium"),
         "BLOQUEADA POR": st.column_config.TextColumn("🔒 BLOQUEADA POR", width="medium"),
         "DEPENDE DE": st.column_config.TextColumn("DEPENDE DE", width="medium"),
+        "GRUPO": st.column_config.TextColumn("GRUPO", width="medium"),
         "SUBTAREAS": st.column_config.TextColumn("SUBTAREAS", width="small"),
         "SUBTAREA DE": st.column_config.TextColumn("SUBTAREA DE", width="medium"),
     }
@@ -595,8 +636,8 @@ def filtrar(d):
     return d[m]
 
 
-t1, t2, t3, tg, td, t4, t5 = st.tabs(["📊 Indicadores", "🗂️ Carátula por municipio", "📝 Actividades",
-                                  "📈 Diagrama de Gantt", "🔗 Dependencias", "📅 Resumen trimestral / semanal", "⚙️ Configuración"])
+t1, t2, t3, tg, td, t4, tgr, t5 = st.tabs(["📊 Indicadores", "🗂️ Carátula por municipio", "📝 Actividades",
+                                  "📈 Diagrama de Gantt", "🔗 Dependencias", "📅 Resumen trimestral / semanal", "🗃️ Grupos y partidas", "⚙️ Configuración"])
 
 # ---------- 1. INDICADORES ----------
 with t1:
@@ -923,6 +964,116 @@ with t4:
     st.dataframe(sem[["MUNICIPIO", "PROYECTO", "NOMBRE", "FECHA LIMITE", "ESTADO", "PERSONA ASIGNADA",
                       "ULTIMO COMENTARIO"]], width="stretch", hide_index=True)
 
+# ---------- GRUPOS Y MOVIMIENTOS ----------
+with tgr:
+    st.subheader("🗃️ Grupos personalizados y movimiento de tareas")
+    st.caption("Las ocho partidas se muestran siempre. Los grupos son propios de cada proyecto. "
+               "Mover una tarea también mueve sus subtareas y conserva sus datos y dependencias.")
+    if not muns:
+        st.info("Primero crea un proyecto en Configuración.")
+    else:
+        c = st.columns(2)
+        mg = c[0].selectbox("Municipio", muns, key="gr_mun")
+        pg_opts = sorted(df.loc[df["MUNICIPIO"] == mg, "PROYECTO"].unique())
+        pg = c[1].selectbox("Proyecto", pg_opts, key="gr_proy")
+        proyecto_df = df[(df["MUNICIPIO"] == mg) & (df["PROYECTO"] == pg)]
+        registro = leer_grupos()
+        secciones_proyecto = SECCIONES + [x for x in proyecto_df["SECCION"].unique() if x and x not in SECCIONES]
+        secg = st.selectbox("Partida a administrar", secciones_proyecto, key="gr_sec")
+        kreg = clave_grupos(mg, pg, secg)
+        existentes = list(grupos_partida(registro, mg, pg, secg))
+        with st.form("crear_grupo"):
+            nombre_grupo = st.text_input("Nuevo grupo personalizado", placeholder="Ej. Ingeniería hidráulica")
+            crear = st.form_submit_button("➕ Crear grupo")
+        if crear:
+            nombre_grupo = nombre_grupo.strip()
+            if not nombre_grupo or nombre_grupo == "Sin grupo":
+                st.error("Escribe un nombre distinto de 'Sin grupo'.")
+            elif nombre_grupo in existentes:
+                st.warning("Ese grupo ya existe en esta partida.")
+            else:
+                registro[kreg] = existentes + [nombre_grupo]
+                escribir_grupos(registro)
+                st.rerun()
+        if existentes:
+            st.markdown("**Administrar grupos**")
+            grupo_actual = st.selectbox("Grupo", existentes, key="gr_actual")
+            with st.form("editar_grupo"):
+                nuevo_nombre = st.text_input("Renombrar grupo", value=grupo_actual)
+                a, b = st.columns(2)
+                renombrar = a.form_submit_button("✏️ Renombrar")
+                eliminar = b.form_submit_button("🗑️ Eliminar grupo")
+            if renombrar:
+                nuevo_nombre = nuevo_nombre.strip()
+                if not nuevo_nombre or nuevo_nombre == "Sin grupo" or (nuevo_nombre in existentes and nuevo_nombre != grupo_actual):
+                    st.error("Nombre vacío, reservado o duplicado.")
+                else:
+                    registro[kreg] = [nuevo_nombre if x == grupo_actual else x for x in existentes]
+                    nuevo = df.copy()
+                    mask = (nuevo["MUNICIPIO"] == mg) & (nuevo["PROYECTO"] == pg) & (nuevo["SECCION"] == secg) & (nuevo["GRUPO"] == grupo_actual)
+                    nuevo.loc[mask, "GRUPO"] = nuevo_nombre
+                    guardar(nuevo)
+                    escribir_grupos(registro)
+                    st.rerun()
+            if eliminar:
+                registro[kreg] = [x for x in existentes if x != grupo_actual]
+                nuevo = df.copy()
+                mask = (nuevo["MUNICIPIO"] == mg) & (nuevo["PROYECTO"] == pg) & (nuevo["SECCION"] == secg) & (nuevo["GRUPO"] == grupo_actual)
+                nuevo.loc[mask, "GRUPO"] = ""
+                guardar(nuevo)
+                escribir_grupos(registro)
+                st.rerun()
+            with st.form("reordenar_grupos"):
+                orden = st.selectbox("Grupo que deseas reordenar", existentes, key="gr_orden")
+                direccion = st.radio("Mover", ["Subir", "Bajar"], horizontal=True)
+                cambiar_orden = st.form_submit_button("↕️ Reordenar grupo")
+            if cambiar_orden:
+                i = existentes.index(orden)
+                j = max(0, i - 1) if direccion == "Subir" else min(len(existentes) - 1, i + 1)
+                existentes[i], existentes[j] = existentes[j], existentes[i]
+                registro[kreg] = existentes
+                escribir_grupos(registro)
+                st.rerun()
+        st.divider()
+        st.subheader("↔️ Mover tarea entre grupos o partidas")
+        tareas = proyecto_df[proyecto_df["TAREA PADRE"].fillna("") == ""]
+        if tareas.empty:
+            st.info("No hay tareas principales en este proyecto.")
+        else:
+            nombres = etiquetas(tareas)
+            if True:
+                seleccion = st.selectbox("Tarea que deseas mover", list(nombres), format_func=nombres.get)
+                origen = tareas[tareas["CLAVE"] == seleccion].iloc[0]
+                destino_sec = st.selectbox("Partida destino", secciones_proyecto,
+                                          index=secciones_proyecto.index(origen["SECCION"]) if origen["SECCION"] in secciones_proyecto else 0)
+                destino_grupos = ["Sin grupo"] + grupos_partida(registro, mg, pg, destino_sec)
+                grupo_actual_tarea = origen["GRUPO"] if origen["GRUPO"] in destino_grupos else "Sin grupo"
+                destino_grupo = st.selectbox("Grupo destino", destino_grupos,
+                                            index=destino_grupos.index(grupo_actual_tarea))
+                confirmar = st.button("💾 Mover tarea y sus subtareas", type="primary")
+            if confirmar:
+                nuevo = mover_tarea_y_subtareas(df, seleccion, destino_sec,
+                                                "" if destino_grupo == "Sin grupo" else destino_grupo)
+                guardar(nuevo)
+                st.success("Tarea trasladada sin cambiar su identificador, notas ni dependencias.")
+                st.rerun()
+        st.divider()
+        st.subheader("📂 Vista por partida y grupo")
+        for seccion in secciones_proyecto:
+            ds = proyecto_df[proyecto_df["SECCION"] == seccion]
+            with st.expander(f"{seccion} · {len(ds)} actividades", expanded=(seccion == secg)):
+                grupos = ["Sin grupo"] + grupos_partida(registro, mg, pg, seccion)
+                otros = [x for x in ds["GRUPO"].fillna("").unique() if x and x not in grupos]
+                for grupo in grupos + otros:
+                    dg = ds[ds["GRUPO"].fillna("") == ("" if grupo == "Sin grupo" else grupo)]
+                    with st.container(border=True):
+                        st.markdown(f"**{grupo}** · {len(dg)} tareas/subtareas")
+                        if dg.empty:
+                            st.caption("Grupo vacío")
+                        else:
+                            st.dataframe(vista(dg), column_order=["NOMBRE", "SUBTAREA DE", "ESTADO", "FECHA LIMITE", "PERSONA ASIGNADA"],
+                                         hide_index=True, width="stretch")
+
 # ---------- 5. CONFIGURACIÓN ----------
 with t5:
     st.subheader("➕ Nuevo proyecto (carga las 6 secciones automáticamente)")
@@ -1024,7 +1175,7 @@ with t5:
         try:
             os.makedirs(nueva.strip(), exist_ok=True)
             if copiar:
-                for f in ("tareas.csv", "config.json", "vistas.json", "notas.json"):
+                for f in ("tareas.csv", "config.json", "vistas.json", "notas.json", "grupos.json"):
                     o, n_ = os.path.join(CARPETA, f), os.path.join(nueva.strip(), f)
                     if os.path.exists(o) and not os.path.exists(n_):
                         shutil.copy(o, n_)
