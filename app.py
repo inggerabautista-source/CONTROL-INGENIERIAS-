@@ -30,6 +30,7 @@ DATA, CFG = os.path.join(CARPETA, "tareas.csv"), os.path.join(CARPETA, "config.j
 VISTAS = os.path.join(CARPETA, "vistas.json")
 NOTAS = os.path.join(CARPETA, "notas.json")
 GRUPOS_ARCHIVO = os.path.join(CARPETA, "grupos.json")
+COLORES_ARCHIVO = os.path.join(CARPETA, "colores_estados.json")
 for _f in ("tareas.csv", "config.json"):  # migra datos de versiones anteriores (junto a app.py)
     if os.path.exists(os.path.join(BASE, _f)) and not os.path.exists(os.path.join(CARPETA, _f)):
         shutil.copy(os.path.join(BASE, _f), os.path.join(CARPETA, _f))
@@ -283,6 +284,45 @@ def estados():
     return ESTADOS0
 
 
+COLORES_PREDETERMINADOS = {
+    "SIN INICIAR": "#94A3B8", "DETENIDO": "#EF4444",
+    "EN PROCESO": "#3B82F6", "RE-PROCESO": "#F97316",
+    "COMPLETADO": "#22C55E", "NO APLICA": "#A78BFA",
+}
+
+def leer_colores():
+    try:
+        with open(COLORES_ARCHIVO, encoding="utf-8") as f:
+            personalizados = json.load(f)
+        if not isinstance(personalizados, dict):
+            personalizados = {}
+    except (OSError, ValueError):
+        personalizados = {}
+    return {**COLORES_PREDETERMINADOS, **{
+        k: v for k, v in personalizados.items()
+        if isinstance(v, str) and len(v) == 7 and v.startswith("#")
+        and all(c in "0123456789abcdefABCDEF" for c in v[1:])}}
+
+def guardar_colores(colores):
+    temporal = COLORES_ARCHIVO + ".tmp"
+    with open(temporal, "w", encoding="utf-8") as f:
+        json.dump(colores, f, ensure_ascii=False, indent=2)
+    os.replace(temporal, COLORES_ARCHIVO)
+
+def color_texto(hex_color):
+    rgb = [int(hex_color[i:i+2], 16) for i in (1, 3, 5)]
+    return "#111827" if (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]) > 150 else "#FFFFFF"
+
+def tabla_estados(d):
+    """Resalta solamente la celda ESTADO en tablas de consulta."""
+    if "ESTADO" not in d.columns:
+        return d
+    colores = leer_colores()
+    def estilo(valor):
+        c = colores.get(str(valor))
+        return f"background-color: {c}; color: {color_texto(c)}; font-weight: bold" if c else ""
+    return d.style.map(estilo, subset=["ESTADO"])
+
 def col_cfg(est):
     return {
         "FECHA DE INICIO": st.column_config.DateColumn("FECHA DE INICIO", format="DD/MM/YYYY"),
@@ -455,7 +495,7 @@ def abrir_detalle(clave):
 
 def lista_seleccionable(d, key, cols):
     cfg = {k: v for k, v in col_cfg(EST).items() if k in FECHAS}
-    ev = st.dataframe(d, column_order=cols, column_config=cfg, hide_index=True, width="stretch",
+    ev = st.dataframe(tabla_estados(d), column_order=cols, column_config=cfg, hide_index=True, width="stretch",
                       on_select="rerun", selection_mode="single-row", key=f"{key}_{sv()}")
     filas = ev.selection.rows if ev is not None and getattr(ev, "selection", None) else []
     if filas:
@@ -586,6 +626,24 @@ for _m in st.session_state.pop("avisos", []):
 
 # ---------- sidebar: periodo ----------
 st.sidebar.title("🏗️ Control de Proyectos")
+with st.sidebar.expander("🎨 Colores de estados", expanded=False):
+    st.caption("Elige el color de cada estado. Se guardará y aparecerá al volver a abrir la aplicación.")
+    colores_actuales = leer_colores()
+    with st.form("form_colores_estados"):
+        nuevos_colores = {}
+        for nombre_estado in EST:
+            nuevos_colores[nombre_estado] = st.color_picker(
+                nombre_estado, value=colores_actuales.get(nombre_estado, "#64748B"),
+                key=f"color_estado_{nombre_estado}")
+        guardar_paleta = st.form_submit_button("💾 Guardar colores", type="primary")
+    if guardar_paleta:
+        guardar_colores(nuevos_colores)
+        st.success("Colores guardados para próximas sesiones.")
+        st.rerun()
+    if st.button("Restablecer colores originales", key="restablecer_colores"):
+        guardar_colores(COLORES_PREDETERMINADOS)
+        st.rerun()
+
 if "vista_ini" not in st.session_state:  # abre la vista predeterminada, si existe
     st.session_state.vista_ini = True
     _vp = leer_vistas()
@@ -641,6 +699,15 @@ t1, t2, t3, tg, td, t4, tgr, t5 = st.tabs(["📊 Indicadores", "🗂️ Carátul
 
 # ---------- 1. INDICADORES ----------
 with t1:
+    st.markdown("**Estados de actividades**")
+    _pal = leer_colores()
+    _etiquetas = " ".join(
+        f'<span style="display:inline-block;background:{_pal.get(e, "#64748B")};'
+        f'color:{color_texto(_pal.get(e, "#64748B"))};padding:5px 10px;'
+        f'border-radius:9px;margin:3px;font-weight:650">{e}</span>'
+        for e in EST)
+    st.markdown(_etiquetas, unsafe_allow_html=True)
+    st.caption("Personaliza estos colores desde 🎨 Colores de estados en el menú lateral.")
     d = filtrar(dfv)
     if d.empty:
         st.info("Aún no hay datos. Crea un proyecto en la pestaña ⚙️ Configuración.")
@@ -681,7 +748,7 @@ with t1:
         v = vencidas(d)
         if len(v):
             st.subheader("⏰ Actividades vencidas")
-            st.dataframe(v[["MUNICIPIO", "PROYECTO", "NOMBRE", "FECHA LIMITE", "ESTADO", "PERSONA ASIGNADA"]],
+            st.dataframe(tabla_estados(v[["MUNICIPIO", "PROYECTO", "NOMBRE", "FECHA LIMITE", "ESTADO", "PERSONA ASIGNADA"]]),
                          width="stretch", hide_index=True)
 
 # ---------- 2. CARÁTULA ----------
@@ -963,7 +1030,7 @@ with td:
                 n.at[i, "PREDECESORAS"] = ";".join(ps + ([a] if a not in ps else []))
             guardar(n); st.rerun()
         st.markdown("**Tareas con dependencias en este proyecto**")
-        st.dataframe(P[P["PREDECESORAS"] != ""][["SECCION", "NOMBRE", "ESTADO", "DEPENDE DE", "BLOQUEADA POR"]],
+        st.dataframe(tabla_estados(P[P["PREDECESORAS"] != ""][["SECCION", "NOMBRE", "ESTADO", "DEPENDE DE", "BLOQUEADA POR"]]),
                      width="stretch", hide_index=True)
 
 # ---------- 4. RESUMEN ----------
@@ -1104,7 +1171,7 @@ with tgr:
                         if dg.empty:
                             st.caption("Grupo vacío")
                         else:
-                            st.dataframe(vista(dg), column_order=["NOMBRE", "SUBTAREA DE", "ESTADO", "FECHA LIMITE", "PERSONA ASIGNADA"],
+                            st.dataframe(tabla_estados(vista(dg)), column_order=["NOMBRE", "SUBTAREA DE", "ESTADO", "FECHA LIMITE", "PERSONA ASIGNADA"],
                                          hide_index=True, width="stretch")
 
 # ---------- 5. CONFIGURACIÓN ----------
