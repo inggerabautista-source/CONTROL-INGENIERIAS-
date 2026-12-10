@@ -835,15 +835,45 @@ with tg:
             hoy_s = dt.date.today().isoformat()
             fig.add_shape(type="line", x0=hoy_s, x1=hoy_s, y0=0, y1=1, yref="paper",
                           line=dict(color="red", dash="dash", width=2))
+            # Controles visuales: no modifican fechas ni dependencias guardadas.
+            st.markdown("**Visualización de dependencias**")
+            modo_lineas = st.radio(
+                "Mostrar conexiones", ["Sin dependencias", "Todas las dependencias", "Solo conflictos"],
+                index=0, horizontal=True, key="gantt_modo_lineas")
+            tareas_visibles = ok[ok["CLAVE"].astype(str).str.strip() != ""].copy()
+            opciones_foco = [""] + tareas_visibles["CLAVE"].tolist()
+            nombres_foco = dict(zip(tareas_visibles["CLAVE"], tareas_visibles["TAREA"]))
+            foco = st.selectbox("Resaltar dependencias directas de una tarea (opcional)",
+                                opciones_foco, format_func=lambda k: nombres_foco.get(k, "Todas las tareas"),
+                                key="gantt_foco")
+            st.caption("Seleccionar una tarea resalta sus conexiones entrantes y salientes. "
+                       "La selección no modifica la programación.")
             pos = {k: i for i, k in enumerate(ok["CLAVE"])}
             ini_, fin_ = dict(zip(ok["CLAVE"], ok["INI"])), dict(zip(ok["CLAVE"], ok["FIN"]))
+            # Evitar conexiones entre proyectos distintos, incluso si hay filtros activos.
+            proyecto_por_clave = dict(zip(ok["CLAVE"], ok["PROYECTO"]))
             for k, ps in zip(ok["CLAVE"], ok["PREDECESORAS"]):
                 for p in str(ps).split(";"):
-                    if p in pos:
-                        choque = ini_[k] <= fin_[p]
-                        fig.add_shape(type="line", xref="x", yref="y", x0=fin_[p].isoformat(), y0=pos[p],
-                                      x1=ini_[k].isoformat(), y1=pos[k],
-                                      line=dict(color="#e53935" if choque else "#607d8b", width=1.4))
+                    if p not in pos or proyecto_por_clave.get(p) != proyecto_por_clave.get(k):
+                        continue
+                    choque = ini_[k] <= fin_[p]
+                    if modo_lineas == "Sin dependencias":
+                        continue
+                    if modo_lineas == "Solo conflictos" and not choque:
+                        continue
+                    directa = bool(foco) and foco in (p, k)
+                    # Cuando se elige una tarea, atenuar las conexiones ajenas.
+                    color_linea = ("#ff5252" if choque else "#90a4ae")
+                    if foco and not directa:
+                        color_linea = "rgba(128,128,128,0.12)"
+                    fig.add_shape(type="line", xref="x", yref="y",
+                                  x0=fin_[p].isoformat(), y0=pos[p],
+                                  x1=ini_[k].isoformat(), y1=pos[k],
+                                  line=dict(color=color_linea,
+                                            width=3.5 if directa else 1.2))
+            if foco and foco in pos:
+                fig.add_hrect(y0=pos[foco]-0.43, y1=pos[foco]+0.43,
+                              fillcolor="rgba(255,193,7,0.16)", line_width=0)
             fig.update_layout(height=max(400, 26 * len(ok) + 120), margin=dict(l=10, r=10, t=30, b=10))
             ev = st.plotly_chart(fig, width="stretch", on_select="rerun", selection_mode="points", key=f"gch_{sv()}")
             pts = ev.selection.points if ev is not None and getattr(ev, "selection", None) else []
@@ -852,7 +882,10 @@ with tg:
                 k_ = (cd[0] if cd else None) or dict(zip(ok["TAREA"], ok["CLAVE"])).get(pts[0].get("y"))
                 if k_:
                     abrir_detalle(k_)
-            st.caption("Las barras oscuras (▌) resumen cada partida · haz clic en una barra para abrir el detalle de la tarea · arriba: número de semana (S) y fecha del lunes · línea roja punteada = hoy · líneas grises = dependencias · líneas rojas = dependencia con choque de fechas.")
+            st.caption("Barras oscuras (▌): resumen de partida · clic en barra: detalle · "
+                       "línea roja punteada: hoy · gris: dependencia sin choque · "
+                       "rojo diagonal: conflicto de fechas · amarillo: tarea resaltada. "
+                       "Los controles solo cambian la visualización.")
         # --- choques de fechas con predecesoras
         _, n_ch = reprograma(df, solo=set(gbase.index))
         if n_ch:
